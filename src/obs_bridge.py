@@ -29,7 +29,9 @@ Inbound HTTP:
 
 Outbound:
   GET /context      → assembled JSON snapshot for orchestrator.py
-  GET /window       → {"window_id", "frames": [{"id", "path", "t"}], "seconds", "now"}
+  GET /window       → {"window_id", "frames": [{"id", "path", "t"}], "crops": [...], "seconds", "now"}
+                      crops (VMEM_INGEST): vision-memory region crops + tiles cut
+                      from the full-res frames → imagelog/DATE/w-<id>/crops/
   GET /description  → {"description": str, "timestamp": float, "age": float}  (legacy perceiver)
 """
 
@@ -75,8 +77,10 @@ from config import (
     PERCEIVER_ENABLED,
     WINDOW_S, WINDOW_FRAMES_MIN, WINDOW_FRAMES_MAX, WINDOW_FRAME_WIDTH,
     IMAGELOG_DIR,
+    VMEM_INGEST, VMEM_TILE_GRID, VMEM_TILE_OVERLAP, VMEM_CROP_FRAMES, AVATAR_OBS_SOURCE,
 )
 import frame_window
+import vision_memory
 
 logging.basicConfig(level=logging.DEBUG, format="%(asctime)s [bridge] %(message)s")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [bridge] %(message)s")
@@ -1062,7 +1066,42 @@ def get_window():
     except Exception as e:
         log.warning(f"/window save failed: {e}")
         return jsonify({"error": f"save failed: {e}"}), 500
-    return jsonify({**saved, "chat": chat, "seconds": seconds, "now": now})
+    crops = []
+    if VMEM_INGEST:
+        try:
+            sources = {"avatar": b} if (b := _avatar_source_b64()) else None
+            crops = frame_window.save_crops(selected, saved, IMAGELOG_DIR, vision_memory.load_regions(),
+                                            VMEM_TILE_GRID, VMEM_TILE_OVERLAP, VMEM_CROP_FRAMES, sources)
+        except Exception as e:
+            log.warning(f"/window crops failed: {e}")   # additive field — never fails the window
+    return jsonify({**saved, "crops": crops, "chat": chat, "seconds": seconds, "now": now})
+
+
+_avatar_client = None
+_avatar_client_lock = threading.Lock()   # own lock — never _lock
+
+
+def _avatar_source_b64() -> str | None:
+    """Full-res screenshot of AVATAR_OBS_SOURCE (if set) for the avatar crop; None on any failure."""
+    global _avatar_client
+    if not AVATAR_OBS_SOURCE:
+        return None
+    with _avatar_client_lock:
+        try:
+            if _avatar_client is None:
+                _avatar_client = _make_req_client()
+            if _avatar_client is None:
+                return None
+            # width/height omitted (not null) = the source's full resolution
+            raw = _avatar_client.send("GetSourceScreenshot", {
+                "sourceName": AVATAR_OBS_SOURCE, "imageFormat": "jpg", "imageCompressionQuality": 85,
+            }).image_data
+            return (raw.split(",", 1)[1] if "," in raw else raw) or None
+        except Exception as e:
+            if _is_connection_error(e):
+                _avatar_client = None
+            log.debug(f"avatar source screenshot failed: {e}")
+            return None
 
 
 @app.get("/description")

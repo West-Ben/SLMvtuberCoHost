@@ -32,7 +32,10 @@ from pathlib import Path
 
 import tags
 
-PROMPT_FORMAT_VERSION = "rx1"
+# rx2: optional "[RECALL] This looks like <label>." lines (vision memory) after
+# the frames header. A window without recall renders byte-identical to rx1.
+PROMPT_FORMAT_VERSION = "rx2"
+RECALL_TAG = "[RECALL]"
 
 # ─── Gemma 4 special tokens (from the base tokenizer_config) ─
 
@@ -116,17 +119,30 @@ def prompt_version(system: str) -> str:
 
 # ─── Window text ──────────────────────────────────────────
 
+def recall_lines(labels: list[str] | None) -> list[str]:
+    """Vision-memory exemplar hits → "[RECALL] This looks like <label>." (deduped, in order)."""
+    out, seen = [], set()
+    for label in labels or []:
+        label = " ".join(sanitize(str(label)).replace("_", " ").split())
+        if label and label not in seen:
+            seen.add(label)
+            out.append(f"{RECALL_TAG} This looks like {label}.")
+    return out
+
+
 def format_window_text(
     speech: list[dict],
     chat: list[dict],
     n_frames: int,
     window_start: float | None = None,
     window_end: float | None = None,
+    recall: list[str] | None = None,
 ) -> str:
     """
     The text half of a window's user turn.
       speech: [{"t": float, "text": str}]          Ben (STT)
       chat:   [{"t": float, "user": str, "text": str}]  viewers (untrusted)
+      recall: exemplar labels from vision memory (rendered by recall_lines)
     Times are rendered relative to window_start, merged in time order.
     """
     t0 = window_start
@@ -138,6 +154,7 @@ def format_window_text(
     if n_frames:
         span = f" over {window_end - t0:.0f}s" if window_end is not None else ""
         lines.append(f"[{n_frames} frame{'s' if n_frames != 1 else ''}{span}, oldest first]")
+    lines += recall_lines(recall)
 
     events: list[tuple[float, str]] = []
     for s in speech:
@@ -167,6 +184,7 @@ def build_reaction_messages(
     chat: list[dict],
     window_start: float | None = None,
     window_end: float | None = None,
+    recall: list[str] | None = None,
 ) -> list[Turn]:
     """
     system:  rendered system prompt (load_system_prompt())
@@ -174,6 +192,7 @@ def build_reaction_messages(
              "user" is the prior window TEXT (no images); "assistant" is the raw
              prior reply — thoughts are stripped here.
     frames:  current-window frame paths, oldest first.
+    recall:  vision-memory exemplar labels for this window (text only, no images).
     """
     turns = [Turn("system", system.strip())]
     for h in history:
@@ -183,7 +202,7 @@ def build_reaction_messages(
             continue
         turns.append(Turn("user", u))
         turns.append(Turn("assistant", a))
-    text = format_window_text(speech, chat, len(frames), window_start, window_end)
+    text = format_window_text(speech, chat, len(frames), window_start, window_end, recall)
     turns.append(Turn("user", text, tuple(frames)))
     return turns
 

@@ -50,8 +50,10 @@ from config import (
     VOICE_REF_PATH, TTS_DEVICE,
     TTS_SPEAK_PORT, OBS_BRIDGE_PORT,
     EMBED_URL, MEMORY_DB_PATH,
+    VMEM_ENABLED, VMEM_INGEST, VMEM_MODEL, VMEM_DB_PATH,
 )
 from memory import RachelMemory
+import vision_memory
 
 EXPRESSION_EXAGGERATION = {
     "neutral":    0.3,
@@ -101,7 +103,16 @@ torch.backends.cudnn.allow_tf32 = True
 
 # ─── Warudo WebSocket ──────────────────────────────────────
 
+# Last state sent to Warudo — stamped on vision-memory avatar crops (structured
+# state is more reliable than visual recall). Warudo doesn't report hat/outfit back.
+_avatar_state: dict = {"expression": None, "animation": None, "updated": None}
+
+
 def send_warudo_action(action: str, data: str = None) -> dict:
+    if action == "set_expression":
+        _avatar_state.update(expression=data, updated=time.time())
+    elif action == "play_animation":
+        _avatar_state.update(animation=data, updated=time.time())
     payload = {"action": action}
     if data is not None:
         payload["data"] = data
@@ -409,6 +420,10 @@ def start_speak_server():
     POST /memory/write           {"text", "emotion", "intensity"}
     POST /memory/dream           {}
     GET  /memory/stats
+    POST /vmem/ingest            {window_id, frame_paths, crop_paths, meta} → queued, returns at once
+    POST /vmem/query             {image_path | crop_path | image_paths, k, collection | collections,
+                                  exclude_session?, exclude_after_ts?, min_sim} → {ready, results}
+    GET  /vmem/stats
     """
     class _Handler(BaseHTTPRequestHandler):
         def _read_body(self):
@@ -427,6 +442,8 @@ def start_speak_server():
             try:
                 if self.path == "/memory/stats":
                     self._respond(_mem.stats() if _mem else {"error": "memory not ready"})
+                elif self.path == "/vmem/stats":
+                    self._respond(_vmem.stats() if _vmem else {"ready": False, "state": "disabled"})
                 else:
                     self._respond({"error": "not found"}, 404)
             except Exception as e:
@@ -527,6 +544,14 @@ def start_speak_server():
                         return
                     stats = _mem.dream(verbose=True)
                     self._respond(stats)
+
+                # Vision memory: ingest only enqueues; query embeds on the caller's
+                # thread (no GPU wait). Neither touches the TTS lock.
+                elif self.path == "/vmem/ingest":
+                    self._respond(_vmem.ingest(body) if _vmem else {"queued": False, "state": "disabled"})
+
+                elif self.path == "/vmem/query":
+                    self._respond(_vmem.query(body) if _vmem else {"ready": False, "state": "disabled", "results": []})
 
                 else:
                     self._respond({"error": "not found"}, 404)
@@ -746,7 +771,35 @@ def write_memory(
 
 _tts: RachelTTS | None = None
 _mem: RachelMemory | None = None
+_vmem: "vision_memory.VisionMemoryService | None" = None
 _offload_tts_url: str | None = None
+
+
+def _gpu_idle() -> bool:
+    """Vision-memory ingest waits while Chatterbox is generating."""
+    return _tts is None or not _tts._gen_lock.locked()
+
+
+def _start_vision_memory():
+    """Model download/load runs on the service's own thread — TTS startup is not delayed. Never raises."""
+    global _vmem
+    if not (VMEM_INGEST or VMEM_ENABLED):
+        print("[--] Vision memory   : off (VMEM_INGEST=false, VMEM_ENABLED=false)")
+        return
+    import logging
+    vlog = logging.getLogger("vmem")     # server.py has no logging config; show download/ready lines
+    if not vlog.handlers:
+        h = logging.StreamHandler()
+        h.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        vlog.addHandler(h)
+        vlog.setLevel(logging.INFO)
+    try:
+        _vmem = vision_memory.VisionMemoryService(
+            gpu_idle=_gpu_idle, avatar_state=lambda: dict(_avatar_state)).start()
+        print(f"[..] Vision memory   : loading {VMEM_MODEL} in the background -> {VMEM_DB_PATH}")
+    except Exception as e:
+        _vmem = None
+        print(f"[!!] Vision memory unavailable: {e}")
 
 if __name__ == "__main__":
     import argparse as _ap
@@ -759,6 +812,7 @@ if __name__ == "__main__":
     )
     _args = _parser.parse_args()
     _offload_tts_url = _args.offload_tts
+    _start_vision_memory()
     _tts = RachelTTS(device=TTS_DEVICE, voice_ref=VOICE_REF_PATH, skip_model=bool(_offload_tts_url))
     _mem = RachelMemory(persist_dir=MEMORY_DB_PATH)
     start_speak_server()

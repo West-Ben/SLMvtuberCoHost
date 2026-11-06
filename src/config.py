@@ -131,6 +131,38 @@ REACTION_SAMPLING   = {
     "top_k":       int(os.getenv("REACTION_TOP_K",         "64")),
 }
 
+# ─── Vision memory (vision_memory.py, hosted by server.py) ─
+# Phase 1: ingest on, retrieval off. VMEM_ENABLED turns on [RECALL] lines in reactions.
+def _env(name: str, default: str) -> str:
+    """Like os.getenv, but an empty value (a blank `KEY=` in .env) means the default."""
+    return os.getenv(name) or default
+
+def _flag(name: str, default: str) -> bool:
+    return _env(name, default).lower() in ("1", "true", "yes")
+
+VMEM_ENABLED          = _flag("VMEM_ENABLED", "false")   # Phase 2 retrieval into reactions
+VMEM_INGEST           = _flag("VMEM_INGEST",  "true")    # crops in /window + /vmem/ingest
+VMEM_MODEL            = _env("VMEM_MODEL",          "google/siglip2-base-patch16-384")
+VMEM_MODEL_FALLBACK   = _env("VMEM_MODEL_FALLBACK", "google/siglip-base-patch16-384")
+VMEM_MODEL_DIR        = Path(_env("VMEM_MODEL_DIR", str(REPO_ROOT / "models" / "vmem")))  # HF cache dir
+VMEM_MODEL_REVISION   = os.getenv("VMEM_MODEL_REVISION") or None                               # optional pin
+VMEM_DB_PATH          = Path(_env("VMEM_DB_PATH",   str(REPO_ROOT / "rachel_vmem_db")))
+VMEM_REGIONS_PATH     = Path(_env("VMEM_REGIONS_PATH", str(REPO_ROOT / "vision_regions.json")))
+VMEM_TILE_GRID        = _env("VMEM_TILE_GRID",      "3x2")
+VMEM_TILE_OVERLAP     = float(_env("VMEM_TILE_OVERLAP", "0.15"))
+# Which sampled frames get crops: "mid" (the window's representative frame) or "all".
+# "all" = up to 10 frames × (regions + 6 tiles) per window, ≈10× the disk and GPU.
+VMEM_CROP_FRAMES      = _env("VMEM_CROP_FRAMES",    "mid")
+VMEM_EXCLUDE_RECENT_S = float(_env("VMEM_EXCLUDE_RECENT_S", "600"))
+VMEM_MIN_SIM          = float(_env("VMEM_MIN_SIM",  "0.80"))
+VMEM_TOP_K            = int(_env("VMEM_TOP_K",      "2"))
+VMEM_QUEUE_MAX        = int(_env("VMEM_QUEUE_MAX",  "64"))
+VMEM_QUERY_TIMEOUT_S  = float(_env("VMEM_QUERY_TIMEOUT_S", "0.15"))
+VMEM_DEDUPE           = _flag("VMEM_DEDUPE", "false")    # reviewer near-dupe via embeddings
+# Rachel's avatar crop: an OBS source captured by obs_bridge, else the "avatar"
+# bbox in vision_regions.json, else no avatar crop.
+AVATAR_OBS_SOURCE     = _env("AVATAR_OBS_SOURCE", "")
+
 # ─── Paths ────────────────────────────────────────────────
 PERSONA_DIR     = REPO_ROOT / "persona"
 IMAGELOG_DIR    = REPO_ROOT / "imagelog"

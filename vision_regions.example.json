@@ -1,0 +1,5 @@
+{
+  "_comment": "Copy to vision_regions.json (gitignored) and fit to your OBS layout. Normalised 0-1 x, y, w, h of the 1280x720 screenshot. Missing or empty file = tiles only. 'avatar' is skipped when AVATAR_OBS_SOURCE is set.",
+  "avatar":       {"x": 0.74, "y": 0.42, "w": 0.26, "h": 0.58},
+  "hud_portrait": {"x": 0.02, "y": 0.80, "w": 0.09, "h": 0.17}
+}

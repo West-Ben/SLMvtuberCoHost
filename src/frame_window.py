@@ -7,6 +7,8 @@ import) so it can be unit-tested. Three steps, only the first under _lock:
   snapshot(ring, lock, seconds, now)   copy (ts, b64) refs under the lock, release
   select_frames(entries, min, max)     motion-driven thinning, outside the lock
   save_frames(selected, ...)           downscale + write JPEGs, outside the lock
+  save_crops(selected, saved, ...)     vision-memory region crops + tiles from the
+                                       FULL-RES ring frames (before downscale), outside the lock
 """
 
 import base64
@@ -111,3 +113,66 @@ def save_frames(
         (out_dir / name).write_bytes(downscale_jpeg(b64, width))
         frames.append({"id": f"{window_id}-{i:02d}", "path": (rel_dir / name).as_posix(), "t": ts})
     return {"window_id": window_id, "frames": frames}
+
+
+def _decode(b64: str) -> Image.Image:
+    return Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+
+
+def save_crops(
+    selected: list[tuple[float, str]],
+    saved: dict,
+    imagelog_dir: Path,
+    regions: dict | None = None,
+    grid: str = "3x2",
+    overlap: float = 0.15,
+    which: str = "mid",
+    sources: dict[str, str] | None = None,
+    quality: int = 85,
+) -> list[dict]:
+    """
+    Region crops + overlapping tiles of the full-res frames save_frames() just
+    wrote, into <window dir>/crops/NN-<name>.jpg. which="mid" crops only the
+    representative (middle) frame — vision_memory.mid_frame's rule — "all"
+    every sampled frame. sources: {"avatar": b64} whole-source captures (an
+    OBS source) that replace the same-named bbox region.
+
+    Returns [{"id", "path", "frame_id", "frame_path", "region", "bbox", "t"}];
+    bbox is (x0, y0, x1, y1) in source-frame pixels.
+    """
+    import vision_memory   # crop geometry (pure; heavy deps are lazy)
+
+    frames = saved.get("frames") or []
+    if not frames or len(frames) != len(selected):
+        return []
+    picks = range(len(frames)) if which == "all" else [len(frames) // 2]
+    rel_dir = Path(frames[0]["path"]).parent / "crops"
+    out_dir = imagelog_dir.parent / rel_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    window_id = saved.get("window_id") or ""
+    sources = sources or {}
+    crops = []
+
+    def _write(img: Image.Image, idx: int, spec: dict, frame: dict, ts: float):
+        name = f"{idx + 1:02d}-{spec['name']}.jpg"
+        img.save(out_dir / name, format="JPEG", quality=quality)
+        crops.append({"id": f"{window_id}-{idx + 1:02d}-{spec['name']}", "path": (rel_dir / name).as_posix(),
+                      "frame_id": frame["id"], "frame_path": frame["path"], "region": spec["region"],
+                      "bbox": list(spec["bbox"]), "t": ts})
+
+    for idx in picks:
+        ts, b64 = selected[idx]
+        img = _decode(b64)
+        specs = vision_memory.crop_specs(img.width, img.height, regions, grid, overlap,
+                                         skip_regions=tuple(sources))
+        for spec in specs:
+            _write(img.crop(spec["bbox"]), idx, spec, frames[idx], ts)
+    mid = len(frames) // 2
+    for name, b64 in sources.items():
+        try:
+            src = _decode(b64)
+        except Exception:
+            continue
+        _write(src, mid, {"name": name, "region": name, "bbox": (0, 0, src.width, src.height)},
+               frames[mid], selected[mid][0])
+    return crops

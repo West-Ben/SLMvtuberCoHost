@@ -91,7 +91,9 @@ from config import (
     SILENCE_THRESHOLD, SILENCE_POLL,
     BEN_BUFFER_WINDOW_S,
     VISION_STALE_WARN_S, VISION_STALE_DROP_S,
+    VMEM_ENABLED, VMEM_INGEST, VMEM_TOP_K, VMEM_MIN_SIM, VMEM_EXCLUDE_RECENT_S, VMEM_QUERY_TIMEOUT_S,
 )
+import vision_memory
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [orch] %(message)s")
 log = logging.getLogger(__name__)
@@ -941,6 +943,12 @@ class ReactionEngine:
       frames_fn(seconds) -> {"window_id", "frames": [{"path", "t"}], "chat": [...]}
       player: .play(plan) -> PlaybackTrace            playback.Sequencer (blocks until the reply ends)
       row_logger: .log_reaction(record) -> row_id     (training/training_logger.py)
+      vmem_ingest_fn(fw, meta)                        fire-and-forget vision-memory ingest (VMEM_INGEST)
+      recall_fn(fw, session_id, now) -> dict | None   vision-memory recall (VMEM_ENABLED):
+                                                      {"labels", "hits"}; labels → [RECALL] lines
+
+    Vision memory never raises into or blocks the reaction: both hooks are
+    wrapped, recall has a hard timeout, and failures just mean no recall.
 
     The row is logged after playback so it carries the PlaybackTrace; a
     playback error is caught and the row is still logged.
@@ -951,8 +959,11 @@ class ReactionEngine:
                  adapter_version_fn=lambda: None, sampling: dict | None = None,
                  history_pairs: int = REACTION_HISTORY_PAIRS,
                  stream_active_fn=lambda: True, mute_fn=lambda: False,
-                 silence_s: float = SILENCE_THRESHOLD):
+                 silence_s: float = SILENCE_THRESHOLD,
+                 vmem_ingest_fn=None, recall_fn=None, session_id: str | None = None):
         self.system = system
+        self.vmem_ingest_fn, self.recall_fn = vmem_ingest_fn, recall_fn
+        self.session_id = session_id or f"live-{datetime.fromtimestamp(clock()):%Y%m%d-%H%M%S}"
         self.prompt_version = prompt_format.prompt_version(system)
         self.model_fn, self.frames_fn, self.player, self.row_logger = model_fn, frames_fn, player, row_logger
         self.clock = clock
@@ -1026,10 +1037,24 @@ class ReactionEngine:
             if c.get("t", 0) >= window.start and (c.get("user"), c.get("text")) not in seen
         ]
         chat.sort(key=lambda c: c["t"])
+        kind = input_kind(window.speech, chat)
+
+        if self.vmem_ingest_fn and fw.get("window_id"):
+            try:
+                self.vmem_ingest_fn(fw, {"ts": window.end, "input_kind": kind, "session_id": self.session_id})
+            except Exception as e:
+                log.debug(f"[vmem] ingest hook failed: {e}")
+        recall = None
+        if self.recall_fn and frames:
+            try:
+                recall = self.recall_fn(fw, self.session_id, window.end)
+            except Exception as e:
+                log.debug(f"[vmem] recall hook failed: {e}")
 
         history = [{"user": h["user"], "assistant": h["assistant"]} for h in self.history]
         turns = prompt_format.build_reaction_messages(
             self.system, history, frames, window.speech, chat, window.start, window.end,
+            (recall or {}).get("labels"),
         )
         t0 = time.perf_counter()
         raw = self.model_fn(turns)
@@ -1046,7 +1071,7 @@ class ReactionEngine:
             "window_start":    window.start,
             "window_end":      window.end,
             "flush_reason":    window.reason,
-            "input_kind":      input_kind(window.speech, chat),
+            "input_kind":      kind,
             "frame_paths":     frames,
             "speech":          window.speech,
             "chat":            chat,
@@ -1059,6 +1084,7 @@ class ReactionEngine:
             "plan":            plan.to_dict(),
             "parse_flags":     plan.flags,
             "playback_trace":  None,
+            "vmem_recall":     recall,
         }
         log.info(f"[react] {window.reason} {record['input_kind']} {len(frames)}f {latency_ms}ms "
                  f"flags={plan.flags} → {raw[:100]!r}")
@@ -1110,6 +1136,61 @@ def _fetch_window_frames(seconds: float) -> dict:
     except Exception as e:
         log.warning(f"[window] obs_bridge /window failed: {e}")
         return {}
+
+
+# ── Vision memory (server.py /vmem/*) — never raises, never blocks a reaction ──
+
+_VMEM_URL = SPEAK_URL.rsplit("/", 1)[0]
+_vmem_counters = {"ingest_ok": 0, "ingest_failed": 0, "recall_ok": 0, "recall_failed": 0, "recall_not_ready": 0}
+
+
+def _vmem_ingest(fw: dict, meta: dict) -> None:
+    """POST /vmem/ingest from a daemon thread; failures are swallowed and counted."""
+    def _post():
+        try:
+            game = (_fetch_context().get("stream") or {}).get("game", "")
+            requests.post(f"{_VMEM_URL}/vmem/ingest", json={
+                "window_id": fw.get("window_id"),
+                "frame_paths": [f["path"] for f in fw.get("frames", [])],
+                "crop_paths": fw.get("crops", []),
+                "meta": {**meta, "game": game},
+            }, timeout=3).raise_for_status()
+            _vmem_counters["ingest_ok"] += 1
+        except Exception:
+            _vmem_counters["ingest_failed"] += 1
+    threading.Thread(target=_post, name="vmem-ingest", daemon=True).start()
+
+
+def _vmem_recall(fw: dict, session_id: str, now: float) -> dict | None:
+    """
+    Query with the window's middle frame + its named-region crops (avatar, HUD…;
+    not tiles), excluding this session's last VMEM_EXCLUDE_RECENT_S. Exemplar
+    hits become labels ([RECALL] lines); frame hits are logged only. None on
+    timeout / error / not ready.
+    """
+    paths = [p for p in [vision_memory.mid_frame([f["path"] for f in fw.get("frames", [])])] if p]
+    paths += [c["path"] for c in fw.get("crops", []) if c.get("region") not in (None, "tile")]
+    if not paths:
+        return None
+    try:
+        r = requests.post(f"{_VMEM_URL}/vmem/query", json={
+            "image_paths": paths, "collections": [vision_memory.EXEMPLARS, vision_memory.FRAMES],
+            "k": VMEM_TOP_K, "min_sim": VMEM_MIN_SIM,
+            "exclude_session": session_id, "exclude_after_ts": now - VMEM_EXCLUDE_RECENT_S,
+        }, timeout=(VMEM_QUERY_TIMEOUT_S, VMEM_QUERY_TIMEOUT_S))
+        data = r.json()
+    except Exception:
+        _vmem_counters["recall_failed"] += 1
+        return None
+    if not data.get("ready"):
+        _vmem_counters["recall_not_ready"] += 1
+        return None
+    _vmem_counters["recall_ok"] += 1
+    hits = [{"id": h["id"], "collection": h["collection"], "sim": h["sim"],
+             **({"label": h["metadata"]["label"]} if h["metadata"].get("label") else {})}
+            for h in data.get("results", [])]
+    labels = [h["label"] for h in hits if h["collection"] == vision_memory.EXEMPLARS and h.get("label")]
+    return {"labels": labels[:VMEM_TOP_K], "hits": hits}
 
 
 def _model_base_url() -> tuple[str, str]:
@@ -1238,7 +1319,8 @@ def _applied_adapter_version() -> str:
 _engine: ReactionEngine | None = None
 
 
-def _make_engine(row_logger=None, player=None) -> ReactionEngine:
+def _make_engine(row_logger=None, player=None, ingest: bool = VMEM_INGEST) -> ReactionEngine:
+    """ingest=False for printed-only reactions (--text, preflight) so they don't land in vision memory."""
     return ReactionEngine(
         system=prompt_format.load_system_prompt(),
         model_fn=_reaction_model_call,
@@ -1249,6 +1331,8 @@ def _make_engine(row_logger=None, player=None) -> ReactionEngine:
         sampling={**REACTION_SAMPLING, "max_tokens": REACTION_MAX_TOKENS, "transport": _transport()},
         stream_active_fn=lambda: _stream_active(_fetch_context()),
         mute_fn=STT_MUTE_LOCK.exists,
+        vmem_ingest_fn=_vmem_ingest if ingest else None,
+        recall_fn=_vmem_recall if VMEM_ENABLED else None,
     )
 
 
@@ -1398,6 +1482,8 @@ def get_status():
         "quiet_for_s": round(now - _engine.last_spoke_at, 1),
         "last_reaction": _engine.last_reaction, "adapter": _lora_state.get("applied") or "base_core",
         "prompt_version": _engine.prompt_version,
+        "vmem": {"ingest": _engine.vmem_ingest_fn is not None, "recall": _engine.recall_fn is not None,
+                 **_vmem_counters},
     })
 
 
@@ -1456,7 +1542,7 @@ if __name__ == "__main__":
                  f"transport={_transport()}  adapter={_applied_adapter_version()}")
         if args.text:
             # One-shot: treat TEXT as Ben's speech in a window of the latest frames; print, don't speak or log.
-            _engine = _make_engine(row_logger=None, player=PrintPlayer())
+            _engine = _make_engine(row_logger=None, player=PrintPlayer(), ingest=False)
             _engine.on_speech(args.text)
             record = _engine.react(_engine.acc.flush("oneshot"))
             if record:

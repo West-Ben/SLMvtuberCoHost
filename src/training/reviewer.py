@@ -45,7 +45,7 @@ import prompt_format                         # noqa: E402
 import tags                                  # noqa: E402
 import tag_parser                            # noqa: E402
 import frame_window                          # noqa: E402
-from config import CURATED_DIR, DPO_DIR, PERSONA_DIR, ROWS_DIR   # noqa: E402
+from config import CURATED_DIR, DPO_DIR, PERSONA_DIR, ROWS_DIR, VMEM_DEDUPE   # noqa: E402
 from training import training_logger as tl   # noqa: E402
 from training import row_prompt              # noqa: E402
 
@@ -335,12 +335,32 @@ def _mid_frame_sig(row: dict):
 
 
 def near_duplicate(a: dict, b: dict, a_sig, b_sig, scene_thresh: float = 6.0) -> bool:
-    """Same-looking scene AND similar output."""
+    """Same-looking scene AND similar output. Sigs are 32×32 arrays, or vision-memory cluster ids (int)."""
     if jaccard(_trigrams(a["final_output"]), _trigrams(b["final_output"])) < 0.5:
         return False
     if a_sig is None or b_sig is None:
         return True
+    if isinstance(a_sig, int) and isinstance(b_sig, int):
+        return a_sig == b_sig
     return float(abs(a_sig - b_sig).mean()) < scene_thresh
+
+
+def _vmem_scene_keys(rows: list[dict]) -> dict[str, int] | None:
+    """
+    VMEM_DEDUPE: cluster the rows' middle frames by image embedding (cosine ≥
+    0.95). Off by default; any failure falls back to the signature check.
+    """
+    if not VMEM_DEDUPE:
+        return None
+    try:
+        import vision_memory
+        with_frames = [r for r in rows if r.get("frame_paths")]
+        labels = vision_memory.near_dupe_clusters(
+            [vision_memory.mid_frame(r["frame_paths"]) for r in with_frames], sim=0.95, root=ROOT)
+        return {r["id"]: int(lab) for r, lab in zip(with_frames, labels)}
+    except Exception as e:
+        print(f"[reviewer] VMEM_DEDUPE unavailable ({e}) — using frame signatures")
+        return None
 
 
 def mean_score(row: dict) -> float:
@@ -354,12 +374,13 @@ def stratified_select(rows: list[dict], cap: int = NIGHTLY_CAP) -> list[dict]:
     for r in sorted(rows, key=lambda r: (r.get("human") != "good", -mean_score(r))):
         buckets[r["input_kind"]].append(r)
     chosen, sigs = [], []
+    scene_keys = _vmem_scene_keys(rows)
     while len(chosen) < cap and any(buckets.values()):
         for kind in sorted(buckets):
             if not buckets[kind] or len(chosen) >= cap:
                 continue
             cand = buckets[kind].pop(0)
-            sig = _mid_frame_sig(cand)
+            sig = scene_keys.get(cand["id"]) if scene_keys is not None else _mid_frame_sig(cand)
             if any(near_duplicate(cand, c, sig, s) for c, s in zip(chosen, sigs)):
                 continue
             chosen.append(cand)

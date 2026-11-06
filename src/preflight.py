@@ -10,7 +10,10 @@ preflight.py — start-of-stream checklist. Exit code 0 = PASS.
                 needs a restart — --serve-cmd prints the command)
   4. services   obs_bridge /window, TTS server (warn only); each vocal tag
                 synthesised alone must give a non-empty clip
-                (tests/test_tts_smoke.py runs the same check under pytest)
+                (tests/test_tts_smoke.py runs the same check under pytest);
+                vision memory: embedder on disk / downloadable (HEAD only),
+                loaded model id + dim, /vmem/stats, one-image embed round trip
+                (WARN unless VMEM_ENABLED)
   5. dry run    one real reaction: latest frames → model → parser; printed,
                 not spoken, not logged
 
@@ -31,6 +34,7 @@ import tags
 from config import (
     ADAPTER_REGISTRY, BASE_CORE_GGUF, BASE_CORE_MMPROJ, LLAMACPP_DIR, LLM_URL,
     LEAD_S, OBS_BRIDGE_URL, REACTION_MODE, REPO_ROOT, SPEAK_URL,
+    VMEM_ENABLED, VMEM_MODEL, VMEM_MODEL_FALLBACK, VMEM_MODEL_REVISION,
 )
 
 PARSER_TESTS = ["tests/test_tags.py", "tests/test_tag_parser.py", "tests/test_playback.py",
@@ -130,6 +134,52 @@ def check_services(r: Report):
             r.add("WARN", name, f"unreachable ({e.__class__.__name__})")
 
 
+def check_vision_memory(r: Report):
+    """
+    Embedder on disk or downloadable (HEAD only), what server.py actually
+    loaded, /vmem/stats, and a one-image embed round trip. FAIL only when
+    VMEM_ENABLED (retrieval in reactions); otherwise problems are WARN.
+    """
+    import vision_memory
+    bad = "FAIL" if VMEM_ENABLED else "WARN"
+    local = next((p for m in (VMEM_MODEL, VMEM_MODEL_FALLBACK)
+                  if m and (p := vision_memory.find_local(m, revision=VMEM_MODEL_REVISION if m == VMEM_MODEL else None))),
+                 None)
+    if local:
+        r.add("PASS", "vmem model on disk", str(local))
+    elif vision_memory.model_downloadable(VMEM_MODEL, VMEM_MODEL_REVISION):
+        r.add("PASS", "vmem model", f"{VMEM_MODEL} not on disk but downloadable (server.py fetches it at startup)")
+    else:
+        r.add(bad, "vmem model", f"{VMEM_MODEL} neither on disk nor reachable — `python -m vision_memory fetch-model`")
+    base = SPEAK_URL.rsplit("/", 1)[0]
+    try:
+        s = requests.get(f"{base}/vmem/stats", timeout=3).json()
+    except Exception as e:
+        r.add(bad, "vmem stats", f"server.py unreachable ({e.__class__.__name__})")
+        return
+    if not s.get("ready"):
+        r.add(bad, "vmem", f"state={s.get('state')} {s.get('error') or ''}".strip())
+        return
+    r.add("PASS", "vmem model loaded", f"{s.get('model_id')} dim={s.get('dim')}"
+                                       f"{' (fallback)' if s.get('fallback') else ''}")
+    r.add(bad if s.get("disabled") else "PASS", "vmem collections",
+          f"{s.get('counts')} disabled={s.get('disabled')} — run `python -m vision_memory reindex`"
+          if s.get("disabled") else f"{s.get('counts')} queue={s.get('queue_depth')} drops={s.get('dropped')}")
+    probe = REPO_ROOT / "imagelog" / "_preflight_vmem.jpg"
+    try:
+        from PIL import Image
+        probe.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (384, 384), (40, 90, 160)).save(probe)
+        d = requests.post(f"{base}/vmem/query", json={"image_path": str(probe), "collection": "vmem_frames", "k": 1},
+                          timeout=10).json()
+        ok = d.get("ready") and "error" not in d
+        r.add("PASS" if ok else bad, "vmem embed round-trip", "ok" if ok else str(d)[:120])
+    except Exception as e:
+        r.add(bad, "vmem embed round-trip", f"{e.__class__.__name__}: {e}")
+    finally:
+        probe.unlink(missing_ok=True)
+
+
 def check_vocal_clips(r: Report):
     """Decision D: each vocal tag synthesised alone must give a non-empty clip (Chatterbox regression guard)."""
     base = SPEAK_URL.rsplit("/", 1)[0]
@@ -146,7 +196,7 @@ def check_vocal_clips(r: Report):
 
 
 def dry_reaction(r: Report):
-    eng = orch._make_engine(row_logger=None, player=orch.PrintPlayer())
+    eng = orch._make_engine(row_logger=None, player=orch.PrintPlayer(), ingest=False)
     eng.on_speech("preflight check — say something about this game")
     rec = eng.react(eng.acc.flush("preflight"))
     if rec is None:
@@ -174,6 +224,7 @@ def main() -> int:
     check_parser_tests(r)
     check_serving(r)
     check_services(r)
+    check_vision_memory(r)
     check_vocal_clips(r)
     if not a.skip_dry_run:
         dry_reaction(r)
