@@ -20,12 +20,12 @@ MCP_PORT          = 8050    # server.py FastMCP
 STT_SERVER_PORT   = 8053    # stt-server.py audio-context endpoint
 
 # ─── Service URLs ─────────────────────────────────────────
-ORCHESTRATOR_URL = f"http://localhost:{ORCHESTRATOR_PORT}"
-STT_SERVER_URL   = f"http://localhost:{STT_SERVER_PORT}"
-OBS_BRIDGE_URL   = f"http://localhost:{OBS_BRIDGE_PORT}"
-SPEAK_URL        = f"http://localhost:{TTS_SPEAK_PORT}/speak"
+ORCHESTRATOR_URL = f"http://127.0.0.1:{ORCHESTRATOR_PORT}"
+STT_SERVER_URL   = f"http://127.0.0.1:{STT_SERVER_PORT}"
+OBS_BRIDGE_URL   = f"http://127.0.0.1:{OBS_BRIDGE_PORT}"
+SPEAK_URL        = f"http://127.0.0.1:{TTS_SPEAK_PORT}/speak"
 
-LLM_URL           = os.getenv("LLM_URL",   "http://localhost:8080/v1/chat/completions")
+LLM_URL           = os.getenv("LLM_URL",   "http://127.0.0.1:8080/v1/chat/completions")
 LLM_TOKEN         = os.getenv("LLM_TOKEN",  "local")
 LLM_MODEL         = os.getenv("LLM_MODEL",  "")
 
@@ -33,18 +33,28 @@ HF_URL            = os.getenv("HF_URL",   "")
 HF_TOKEN          = os.getenv("HF_TOKEN", "")
 HF_MODEL          = os.getenv("HF_MODEL", "")
 
+# Which server answers Rachel's reactions. STT keeps using local llama.cpp either way.
+#   llamacpp = LLM_URL (exact prompt via /completion + per-request LoRA)
+#   lmstudio = LMSTUDIO_URL (OpenAI chat API)   hf = HF_URL endpoint (OpenAI chat API)
+MODEL_BACKENDS    = ("llamacpp", "lmstudio", "hf")
+MODEL_BACKEND     = (os.getenv("MODEL_BACKEND", "llamacpp") or "llamacpp").strip().lower()   # llamacpp | lmstudio | hf
+if MODEL_BACKEND not in MODEL_BACKENDS:
+    MODEL_BACKEND = "llamacpp"
+LMSTUDIO_URL      = os.getenv("LMSTUDIO_URL",   "http://127.0.0.1:1234/v1/chat/completions")
+LMSTUDIO_MODEL    = os.getenv("LMSTUDIO_MODEL", "")   # model id as LM Studio lists it
+
 CABLE_DEVICE_NAME   = os.getenv("CABLE_DEVICE_NAME",   "CABLE Input")   # VB-Audio → Warudo lip sync
-SPEAKER_DEVICE_NAME = os.getenv("SPEAKER_DEVICE_NAME", "")              # "" = system default output
+SPEAKER_DEVICE_NAME = os.getenv("SPEAKER_DEVICE_NAME", "")              # Rachel's speaker: "" = current Windows output · none = VB-Cable only · else name (missing → Windows output)
 TTS_DEVICE          = os.getenv("TTS_DEVICE",          "cuda")
 TTS_VOLUME          = float(os.getenv("TTS_VOLUME",    "2.0"))           # linear gain applied to TTS output (1.0 = unity)
 
-VISION_URL        = os.getenv("VISION_URL",     "http://localhost:8080/v1/chat/completions")
+VISION_URL        = os.getenv("VISION_URL",     "http://127.0.0.1:8080/v1/chat/completions")
 VISION_MODEL      = os.getenv("VISION_MODEL",   "gemma-4-e4b")
 
-WARUDO_WS_URL     = os.getenv("WARUDO_WS_URL",  "ws://localhost:19190")
+WARUDO_WS_URL     = os.getenv("WARUDO_WS_URL",  "ws://127.0.0.1:19190")
 
 # ─── OBS WebSocket ────────────────────────────────────────
-OBS_HOST          = os.getenv("OBS_HOST",       "localhost")
+OBS_HOST          = os.getenv("OBS_HOST",       "127.0.0.1")
 OBS_PORT          = int(os.getenv("OBS_PORT",   "4455"))
 OBS_PASSWORD      = os.getenv("OBS_PASSWORD",   "")
 
@@ -107,8 +117,8 @@ EXPR_RESET         = os.getenv("EXPR_RESET", "relaxed")             # Warudo exp
 EXPR_RESET_DELAY_S = float(os.getenv("EXPR_RESET_DELAY_S", "0"))   # cancelled if a new reply starts first
 # REACTION_TRANSPORT: "completion" = exact prompt via llama.cpp /completion
 #                     "chat"       = /chat/completions fallback (server applies its template)
-#                     ""           = auto: chat with --direct (HF endpoint), completion locally
-REACTION_TRANSPORT = os.getenv("REACTION_TRANSPORT", "")
+#                     ""           = auto: completion for MODEL_BACKEND=llamacpp, else chat
+REACTION_TRANSPORT = os.getenv("REACTION_TRANSPORT", "")   # ignored (always chat) unless MODEL_BACKEND=llamacpp
 PERCEIVER_ENABLED  = os.getenv("PERCEIVER_ENABLED", "false").lower() in ("1", "true", "yes")
 
 # Window flush policy (open-decision defaults — change only with a comment)

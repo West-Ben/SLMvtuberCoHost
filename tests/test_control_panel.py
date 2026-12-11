@@ -77,6 +77,73 @@ def test_schema_never_returns_secret_values(monkeypatch):
     assert rows["OBS_PORT"]["type"] == "int" and rows["PERCEIVER_ENABLED"]["type"] == "bool"
 
 
+def test_model_backend_is_a_validated_dropdown(tmp_path):
+    rows = {r["key"]: r for r in settings.schema()}
+    assert [c["value"] for c in rows["MODEL_BACKEND"]["choices"]] == ["llamacpp", "lmstudio", "hf"]
+    assert rows["MODEL_BACKEND"]["group"] == "Model & transport" and rows["MODEL_BACKEND"]["default"] == "llamacpp"
+    env = tmp_path / ".env"
+    res = settings.update({"MODEL_BACKEND": "openai"}, path=env)
+    assert "MODEL_BACKEND" in res["errors"]
+    res = settings.update({"MODEL_BACKEND": "hf"}, path=env)
+    assert res["changed"] == ["MODEL_BACKEND"] and res["restart"] == ["orchestrator"]
+
+
+FAKE_SCAN = {
+    "outputs": [
+        {"index": 3, "name": "Speakers (Focusrite USB Audio)", "host_api": "MME", "channels": 2, "rate": 48000},
+        {"index": 34, "name": "Speakers (Focusrite USB Audio)", "host_api": "Windows WASAPI", "channels": 2, "rate": 48000},
+        {"index": 35, "name": "CABLE Input (VB-Audio Virtual Cable)", "host_api": "Windows WASAPI", "channels": 2, "rate": 48000},
+    ],
+    "inputs": [{"index": 7, "name": "Analogue 1 + 2 (Focusrite USB Audio)", "host_api": "Windows WASAPI",
+                "channels": 2, "rate": 48000}],
+    "default_output": "Speakers (Focusrite USB Audio)",
+}
+
+
+def test_audio_device_settings_are_dropdowns(tmp_path, monkeypatch):
+    env = tmp_path / ".env"
+    env.write_text("SPEAKER_DEVICE_NAME=Razer Barracuda X Chroma\nCABLE_DEVICE_NAME=CABLE Input\n", encoding="utf-8")
+    monkeypatch.setattr(settings, "ENV_PATH", env)
+    monkeypatch.setattr(settings, "env_file_values", lambda path=env: {
+        "SPEAKER_DEVICE_NAME": "Razer Barracuda X Chroma", "CABLE_DEVICE_NAME": "CABLE Input"})
+    monkeypatch.setattr(settings, "_scan_devices", lambda: FAKE_SCAN)
+    rows = {r["key"]: r for r in settings.schema()}
+    spk = rows["SPEAKER_DEVICE_NAME"]
+    assert spk["default_label"] == "Windows default output (Speakers (Focusrite USB Audio))"
+    labels = {c["value"]: c["label"] for c in spk["choices"]}
+    assert labels["Razer Barracuda X Chroma"].endswith("(not found)")      # kept, not wiped
+    assert labels["none"].startswith("Off") and "Speakers (Focusrite USB Audio)" in labels
+    cable = {c["value"]: c["label"] for c in rows["CABLE_DEVICE_NAME"]["choices"]}
+    assert cable["CABLE Input"] == "CABLE Input → CABLE Input (VB-Audio Virtual Cable)"
+    assert [c["value"] for c in rows["MIC_KEYWORD"]["choices"]] == ["Analogue 1 + 2"]
+    assert settings.update({"SPEAKER_DEVICE_NAME": "Some Unplugged Headset"}, path=env)["errors"] == {}
+
+
+def test_audio_device_scan_failure_falls_back_to_text(monkeypatch):
+    def boom():
+        raise OSError("no audio")
+    monkeypatch.setattr(settings, "_scan_devices", boom)
+    rows = {r["key"]: r for r in settings.schema()}
+    assert rows["SPEAKER_DEVICE_NAME"]["choices"] == [] and rows["SPEAKER_DEVICE_NAME"]["default_label"] is None
+
+
+def test_system_prompt_save_backs_up_and_validates(tmp_path, monkeypatch):
+    import prompt_format
+    sp = tmp_path / "SYSTEM_PROMPT.md"
+    sp.write_text("You are Rachel. Tags: {TAG_GRAMMAR}\n", encoding="utf-8")
+    monkeypatch.setattr(prompt_format, "SYSTEM_PROMPT_PATH", sp)
+    monkeypatch.setattr(settings, "SYSTEM_PROMPT_BACKUPS", tmp_path / "bk")
+    v0 = settings.system_prompt()["prompt_version"]
+    assert "error" in settings.save_system_prompt("no placeholder here")
+    assert "error" in settings.save_system_prompt("{TAG_GRAMMAR} <|turn>model")
+    assert settings.save_system_prompt("You are Rachel. Tags: {TAG_GRAMMAR}")["changed"] is False
+    res = settings.save_system_prompt("You are Rachel, louder. Tags: {TAG_GRAMMAR}")
+    assert res["changed"] and res["prompt_version"] != v0 and len(res["backups"]) == 1
+    assert settings.system_prompt_backup(res["backups"][0]) == "You are Rachel. Tags: {TAG_GRAMMAR}\n"
+    with pytest.raises(FileNotFoundError):
+        settings.system_prompt_backup("../.env")
+
+
 # ─── image path guard ─────────────────────────────────────
 
 @pytest.mark.parametrize("p,base", [("../config.py", "imagelog"), ("imagelog/../config.py", "repo"),

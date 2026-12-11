@@ -79,6 +79,7 @@ details summary { cursor: pointer; color: var(--muted); font-size: 12px; margin-
 
 .logview { background: #0b0d11; border: 1px solid var(--line); border-radius: 8px; height: calc(100vh - 260px);
   overflow: auto; font-family: var(--mono); font-size: 12px; padding: 6px 0; }
+.logview.svc-log { height: 240px; margin-top: 6px; font-size: 11px; }
 .logline { padding: 0 10px; white-space: pre-wrap; word-break: break-word; display: flex; gap: 8px; }
 .logline:hover { background: #151922; }
 .logline .t { color: #59607a; flex: none; }

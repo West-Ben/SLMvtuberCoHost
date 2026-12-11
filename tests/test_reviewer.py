@@ -70,17 +70,17 @@ def test_stage_a_repetitive_vs_recent_accepted():
 
 
 def test_stage_a_passes_good_reply():
-    assert rv.stage_a(rec(1, "hela is always cooking. {expr:joy} you know that one."), []) is None
-    assert rv.stage_a(rec(1, "{anim:laugh}[laugh] that was a great move!"), []) is None
-    assert rv.stage_a(rec(1, "Ben you need to use your alt, {anim:shrug}{expr:sad} [sigh] he never listens."), []) is None
-    assert rv.stage_a(rec(1, "that's so dumb {anim:laugh}"), []) is None         # trailing beat = boundary
+    assert rv.stage_a(rec(1, "hela is always cooking. <unused3> you know that one."), []) is None
+    assert rv.stage_a(rec(1, "<unused10><unused22> that was a great move!"), []) is None
+    assert rv.stage_a(rec(1, "Ben you need to use your alt, <unused19><unused1> <unused25> he never listens."), []) is None
+    assert rv.stage_a(rec(1, "that's so dumb <unused10>"), []) is None         # trailing beat = boundary
 
 
 @pytest.mark.parametrize("raw,code", [
-    ("Ben you need {anim:shrug} to use your alt", "tag_mid_phrase"),
-    ("we lost. {expr:sad} [sigh] again.", "chunk_too_short"),
-    ("[sigh] fine.", "chunk_too_short"),
-    ("one two three. {expr:joy} four five six. {anim:wave} seven eight nine. {expr:sad} ten eleven twelve",
+    ("Ben you need <unused19> to use your alt", "tag_mid_phrase"),
+    ("we lost. <unused1> <unused25> again.", "chunk_too_short"),
+    ("<unused25> fine.", "chunk_too_short"),
+    ("one two three. <unused3> four five six. <unused16> seven eight nine. <unused1> ten eleven twelve",
      "too_many_beats"),
 ])
 def test_stage_a_beat_grammar(raw, code):
@@ -94,18 +94,18 @@ def test_unsplit_short_reply_is_not_chunk_too_short():
 # ─── Edit enforcement ─────────────────────────────────────
 
 def test_light_edit_allowed():
-    row = rec(1, "hela is so {expr:joy} cooking right now honestly")     # mid-phrase
+    row = rec(1, "hela is so <unused3> cooking right now honestly")     # mid-phrase
     review, why = rv.enforce_edit(row, good_review(verdict="minor_edit",     # moved to the clause boundary
-                                                   edited_output="{expr:joy} hela is so cooking right now honestly"))
+                                                   edited_output="<unused3> hela is so cooking right now honestly"))
     assert why is None and review["verdict"] == "minor_edit"
 
 
 @pytest.mark.parametrize("edited,reason", [
     ("completely different words about a totally unrelated subject entirely", "edit_too_large"),
     ("hela is so cooking right now, want me to give you tips", "edit_assistant"),
-    ("hela {expr:smug} is so cooking right now honestly", "edit_parse_flags"),
+    ("hela <unused99> is so cooking right now honestly", "edit_parse_flags"),
     ("", "edit_empty"),
-    ("hela is so {expr:joy} cooking right now honestly", "edit_tag_mid_phrase"),
+    ("hela is so <unused3> cooking right now honestly", "edit_tag_mid_phrase"),
 ])
 def test_edit_violations_downgrade_to_reject(edited, reason):
     row = rec(1, "hela is so cooking right now honestly")
@@ -183,6 +183,39 @@ def test_human_good_bypasses_stage_b(env):
     assert called == []
     curated = (root / "curated" / "2026-10-23.jsonl").read_text()
     assert rid in curated
+
+
+def test_cli_error_message_comes_from_stdout(monkeypatch):
+    import subprocess
+    err = 'API Error: 400 claude_code_version_too_old'
+    fake = subprocess.CompletedProcess([], 1, stdout=json.dumps({"is_error": True, "result": err}), stderr="")
+    monkeypatch.setattr(rv.subprocess, "run", lambda *a, **k: fake)
+    monkeypatch.setattr(rv, "review_text", lambda *a: "")
+    with pytest.raises(RuntimeError, match="claude_code_version_too_old"):
+        rv.review_cli({"frame_paths": [], "raw_output": "x"}, "sys")
+
+
+def test_cli_ignores_text_after_the_json(monkeypatch):
+    import subprocess
+    result = '{"verdict": "accept"}\n\nNote: tags {anim:wave} look fine.'
+    fake = subprocess.CompletedProcess([], 0, stdout=json.dumps({"is_error": False, "result": result}), stderr="")
+    monkeypatch.setattr(rv.subprocess, "run", lambda *a, **k: fake)
+    monkeypatch.setattr(rv, "review_text", lambda *a: "")
+    assert rv.review_cli({"frame_paths": [], "raw_output": "x"}, "sys") == {"verdict": "accept"}
+
+
+def test_repeated_identical_stage_b_errors_abort(env):
+    root, rows, lg = env
+    for i in range(5):
+        lg.log_reaction(rec(i, f"hela is cooking again round {i}, honestly."))
+    calls = []
+
+    def broken(*a):
+        calls.append(1)
+        raise RuntimeError("claude -p failed: same thing")
+
+    rep = rv.run(["2026-10-23"], reviewer=broken, rows_dir=rows, dry_run=True)
+    assert len(calls) == rv.STAGE_B_ABORT_AFTER and rep["stage_b_aborted"] == 1
 
 
 def test_stratified_cap_balances_input_kinds():

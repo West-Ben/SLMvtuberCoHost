@@ -2,7 +2,7 @@
 Rachel STT Server  (V5 — listen only)
 ──────────────────────────────────────
 Mic → Silero VAD → Gemma 4 E4B (audio-direct STT)
-  → POST http://localhost:8052/transcription  (orchestrator.py)
+  → POST http://127.0.0.1:8052/transcription  (orchestrator.py)
 
 All LLM calls, TTS, and Warudo control are handled by orchestrator.py + server.py.
 
@@ -55,10 +55,10 @@ from config import (
     MIN_SPEECH_SAMPLES, STT_MUTE_LOCK, ORCHESTRATOR_URL,
     STT_SERVER_PORT, AUDIO_CONTEXT_SECONDS, SPEAKER_DEVICE_NAME,
     STT_BUFFER_SILENCE_S,
-    HF_URL, HF_TOKEN, HF_MODEL,
+    HF_URL, HF_TOKEN, HF_MODEL, LLM_URL,
 )
 
-STT_URL = "http://localhost:8080/v1/chat/completions"
+STT_URL = LLM_URL   # local llama.cpp (the panel's llama service) — was hardcoded to :8080
 STT_MODEL = "gemma-4-e4b"
 
 _offload_stt_url: str | None = None
@@ -335,6 +335,9 @@ def transcribe(audio_b64: str) -> str | None:
             }],
             "temperature": 0.1,
             "top_k": 10,
+            # Gemma 4 thinks by default on llama.cpp: the transcript lands in reasoning_content
+            # and "content" comes back empty. Thinking off = transcript only, and faster.
+            "chat_template_kwargs": {"enable_thinking": False},
         }, timeout=100)
 
         if r.status_code != 200:
@@ -525,7 +528,7 @@ def main():
     def _run_ctx_server():
         _ctx_app.run(host="0.0.0.0", port=STT_SERVER_PORT, threaded=True, use_reloader=False)
     threading.Thread(target=_run_ctx_server, name="ctx-server", daemon=True).start()
-    print(f"  🌐 Audio-context server → http://localhost:{STT_SERVER_PORT}/audio-context")
+    print(f"  🌐 Audio-context server → http://127.0.0.1:{STT_SERVER_PORT}/audio-context")
 
     print("Loading Silero VAD...")
     vad_model = load_silero_vad()

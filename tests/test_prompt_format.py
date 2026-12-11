@@ -104,8 +104,11 @@ def test_system_prompt_file_renders_grammar_and_is_short():
     s = pf.load_system_prompt()
     assert "{TAG_GRAMMAR}" not in s
     assert tags.grammar_summary() in s
-    # ~600 token budget; ~4 chars/token is a conservative English estimate
-    assert len(s) / 4 <= 650
+    # ~1200 token budget (~4 chars/token, a conservative English estimate). Raised from
+    # 650 (2026-11-08): her tastes + the gesture guide must live in the runtime prompt
+    # for an un-tuned hosted model to use them. It's a fixed prefix, so llama.cpp's
+    # cache_prompt absorbs it at inference; training rows grow by ~500 tokens.
+    assert len(s) / 4 <= 1250
 
 
 def test_prompt_version_tracks_system_text():

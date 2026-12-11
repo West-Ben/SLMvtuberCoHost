@@ -12,7 +12,8 @@ Metrics (candidate and baseline = current adapter or base_core, same run, same j
   assistant_rate   share of outputs hitting reviewer.ASSISTANT_PATTERNS
   judge_<score>    Claude rubric means (persona/RUBRIC.md), same as the reviewer
   recognition      share of outputs the judge scores persona ≥ 4 ("recognisably Rachel")
-  core_pass        pass rate on training/data/core_prompts.jsonl regression probes
+  core_pass        pass rate on training/data/core_prompts.jsonl regression probes (mean of
+                   per-probe rates; a probe may carry "frames" and "n" samples)
 
 Promote iff no metric regresses beyond TOLERANCE vs baseline AND all FLOORS
 hold; otherwise keep the previous adapter. Report → adapters/<version>/eval_report.json.
@@ -54,7 +55,7 @@ from training import training_logger as tl        # noqa: E402
 
 EVAL_SET_PATH     = TRAINING_DATA_STATIC / "eval_set.jsonl"
 CORE_PROMPTS_PATH = TRAINING_DATA_STATIC / "core_prompts.jsonl"
-EVAL_LLM_URL      = os.getenv("EVAL_LLM_URL", "http://localhost:8081")
+EVAL_LLM_URL      = os.getenv("EVAL_LLM_URL", "http://127.0.0.1:8081")
 
 BAD_TAG_FLAG_RE = re.compile(r"^(unknown_tag|unknown_vocal|malformed|leak|act_cap|dup_in_group)")
 
@@ -84,7 +85,7 @@ def build_set(n: int = 50, force: bool = False, seed: int = 0, out: Path = EVAL_
     sessions = row_prompt.session_ids(list(by_id.values()))
     reg = registry.load()
     trained_nights = {n for a in reg["adapters"] if a.get("status") == "promoted"
-                      for n in (a.get("data_range") or {}).get("nights", [])}
+                      for n in registry.data_range(a).get("nights", [])}
     pool = [r for r in rows if r["id"][:10] not in trained_nights]
     rng = random.Random(seed)
     by_session = defaultdict(list)
@@ -137,11 +138,11 @@ class LlamaCppGenerator:
             raise SystemExit(f"{version}'s GGUF ({target}) is not loaded in {self.url}; start llama-server with --lora for it")
         return [{"id": i, "scale": 1.0 if name == target else 0.0} for name, i in self._ids.items()]
 
-    def __call__(self, version: str | None, turns: list) -> str:
+    def __call__(self, version: str | None, turns: list, seed: int = 0) -> str:
         body = prompt_format.to_llamacpp_completion(prompt_format.render_inference(turns), ROOT,
                                                     prompt_format.llamacpp_media_marker(self.url))
         body.update({"n_predict": REACTION_MAX_TOKENS, "stream": False, "stop": [prompt_format.EOT],
-                     "lora": self.lora_for(version), "seed": 0, **REACTION_SAMPLING})
+                     "lora": self.lora_for(version), "seed": seed, **REACTION_SAMPLING})
         r = requests.post(f"{self.url}/completion", json=body, timeout=120)
         r.raise_for_status()
         return r.json().get("content", "")
@@ -157,10 +158,20 @@ def eval_turns(item: dict, system: str) -> list:
 
 
 def core_turns(probe: dict, system: str) -> list:
+    """probe "frames": repo-relative image paths (e.g. self-reference probes need her avatar in view)."""
     t = probe.get("t0", 0.0)
     speech = [{"t": t + 2, "text": probe["ben"]}] if probe.get("ben") else []
     chat = [{"t": t + 3, "user": probe.get("user", "viewer"), "text": probe["chat"]}] if probe.get("chat") else []
-    return prompt_format.build_reaction_messages(system, [], [], speech, chat, t, t + 10)
+    return prompt_format.build_reaction_messages(system, [], list(probe.get("frames", [])), speech, chat, t, t + 10)
+
+
+def probe_pass_rate(probe: dict, version: str | None, system: str, generate) -> float:
+    """Share of passing samples. probe "n" (default 1) samples with seeds 0..n-1: at temp 1.0 one
+    sample per probe hides splits (a probe that passes half the time)."""
+    turns, n = core_turns(probe, system), int(probe.get("n", 1))
+    if n == 1:
+        return float(core_pass(probe, generate(version, turns)))
+    return sum(core_pass(probe, generate(version, turns, seed=i)) for i in range(n)) / n
 
 
 def core_pass(probe: dict, output: str) -> bool:
@@ -207,7 +218,7 @@ def evaluate(version: str | None, items: list[dict], probes: list[dict], generat
     outputs = [generate(version, eval_turns(it, system)) for it in items]
     m = text_metrics(outputs)
     if probes:
-        m["core_pass"] = round(sum(core_pass(p, generate(version, core_turns(p, system))) for p in probes) / len(probes), 4)
+        m["core_pass"] = round(sum(probe_pass_rate(p, version, system, generate) for p in probes) / len(probes), 4)
     if judge:
         m.update(judge_metrics(items, outputs, judge, reviewer.persona_system()))
     return {"metrics": m, "samples": [{"id": it["id"], "output": o} for it, o in zip(items[:10], outputs[:10])]}

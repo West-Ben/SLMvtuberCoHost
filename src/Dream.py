@@ -74,10 +74,10 @@ HISTORY_DIR       = os.path.join(WORKSPACE_DIR, ".w_history")
 
 # Memory write goes through server.py's HTTP memory API (8051). The orchestrator
 # posts to /memory/write, so match that route here.
-MEMORY_BASE_URL   = os.getenv("MEMORY_BASE_URL", "http://localhost:8051")
+MEMORY_BASE_URL   = os.getenv("MEMORY_BASE_URL", "http://127.0.0.1:8051")
 MEMORY_WRITE_URL  = os.getenv("MEMORY_WRITE_URL", f"{MEMORY_BASE_URL}/memory/write")
 
-LOCAL_URL  = os.getenv("LOCAL_LLM_URL", "http://localhost:8080/v1/chat/completions")
+LOCAL_URL  = os.getenv("LOCAL_LLM_URL", "http://127.0.0.1:8080/v1/chat/completions")
 HF_URL     = os.getenv("HF_URL", "")
 HF_TOKEN   = os.getenv("HF_TOKEN", "")
 HF_MODEL   = os.getenv("HF_MODEL", "BDubEast/rachel-v6")

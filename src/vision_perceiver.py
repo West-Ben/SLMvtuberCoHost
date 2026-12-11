@@ -287,7 +287,7 @@ def main():
     _no_audio        = args.no_audio
     _enable_thinking = args.thinking
 
-    log.info(f"Starting → http://localhost:{VISION_PERCEIVER_PORT}")
+    log.info(f"Starting → http://127.0.0.1:{VISION_PERCEIVER_PORT}")
     log.info(f"  HF endpoint: {_normalise_hf_url()}  model={HF_MODEL}")
     log.info(f"  OBS:  {OBS_BRIDGE_URL}/context")
     log.info(f"  STT:  {'disabled' if _no_audio else STT_SERVER_URL + '/audio-context'}")

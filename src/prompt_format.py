@@ -88,11 +88,12 @@ class Turn:
 # ─── Text hygiene ─────────────────────────────────────────
 
 def sanitize(text: str) -> str:
-    """Remove special-token literals from untrusted text (STT, chat, history)."""
+    """Remove special-token literals and <unusedN> action slots from untrusted text (STT, chat, history)."""
     if not text:
         return ""
     for tok in (*GEMMA_SPECIAL_TOKENS, LLAMACPP_MEDIA_MARKER):
         text = text.replace(tok, "")
+    text = tags.UNUSED_SLOT_RE.sub("", text)
     return _SPECIAL_LIKE_RE.sub("", text)
 
 

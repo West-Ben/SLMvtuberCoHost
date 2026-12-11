@@ -47,6 +47,13 @@ def get(reg: dict, version: str | None) -> dict | None:
     return next((a for a in reg["adapters"] if a["version"] == version), None)
 
 
+def data_range(adapter: dict | None) -> dict:
+    """An adapter's data_range as a dict. Hand-registered bootstrap adapters (v7) carry a
+    free-text string instead — they cover no curated nights."""
+    dr = (adapter or {}).get("data_range")
+    return dr if isinstance(dr, dict) else {}
+
+
 def register(entry: dict, path: Path = REGISTRY_PATH) -> dict:
     reg = load(path)
     if get(reg, entry["version"]):

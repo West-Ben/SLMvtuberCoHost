@@ -4,6 +4,7 @@
 # Python / tooling caches
 __pycache__/
 .venv/
+.venv-setup.log
 src/control_panel/state.json
 *.pyc
 .pytest_cache/

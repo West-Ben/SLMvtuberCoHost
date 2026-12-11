@@ -16,11 +16,21 @@ def test_vocabularies_match_spec():
     assert tags.ANIMATIONS == {
         "laugh", "bounce", "think", "done", "agree",
         "greetings", "wave", "head_tilt", "tilt", "shrug",
+        "lookAtScreen", "nod",
     }
     assert tags.VOCAL_TAGS == {
         "sigh", "groan", "chuckle", "gasp", "laugh",
         "sniff", "cough", "shush", "clear throat",
     }
+    assert len(tags.SLOT_MAP) == 31
+    assert tags.SLOT_MAP["<unused0>"] == ("expr", "concern")
+    assert tags.SLOT_MAP["<unused3>"] == ("expr", "joy")
+    assert tags.SLOT_MAP["<unused11>"] == ("anim", "bounce")
+    assert tags.SLOT_MAP["<unused20>"] == ("anim", "lookAtScreen")
+    assert tags.SLOT_MAP["<unused21>"] == ("anim", "nod")
+    assert tags.SLOT_MAP["<unused22>"] == ("vocal", "laugh")
+    assert tags.SLOT_MAP["<unused29>"] == ("vocal", "clear throat")
+    assert tags.SLOT_MAP["<unused30>"] == ("vocal", "shush")
 
 
 def test_neutral_aliases_to_relaxed_by_default():
@@ -34,7 +44,8 @@ def test_neutral_aliases_to_relaxed_by_default():
     ("expr", " surprised ", "surprised"),
     ("anim", "head tilt", "head_tilt"),
     ("anim", "head-tilt", "head_tilt"),
-    ("anim", "nod", "agree"),
+    ("anim", "lookAtScreen", "lookAtScreen"),
+    ("anim", "nod", "nod"),
     ("anim", "thinking", "think"),
     ("expr", "thinking", None),      # alias target is an anim, not valid as expr
     ("anim", "neutral", None),       # alias target is an expr, not valid as anim
@@ -51,21 +62,27 @@ def test_aliases_point_at_real_tags():
 
 
 @pytest.mark.parametrize("text,expected", [
-    ("{expr:joy} nice shot", True),
-    ("{expr:joy}{anim:bounce} nice shot", True),
-    ("nice {expr:joy} shot", False),
-    ("{expr:joy} nice {anim:bounce} shot", False),
+    ("<unused3> nice shot", True),
+    ("<unused3><unused11> nice shot", True),
+    ("nice <unused3> shot", False),
+    ("<unused3> nice <unused11> shot", False),
     ("no tags here", False),
-    ("{expr:joy}", True),
-    ("[sigh] {expr:sad} again?", False),   # a vocal tag is spoken content, so the expr tag is mid-line
+    ("<unused3>", True),
+    ("<unused25> <unused1> again?", False),   # vocal slot is spoken content, so expr slot is mid-line
 ])
 def test_is_leading_only(text, expected):
     assert tags.is_leading_only(text) is expected
 
 
 def test_find_tags_order_and_kinds():
-    found = tags.find_tags("a {expr:joy} b {anim:wave} c")
+    found = tags.find_tags("a <unused3> b <unused16> c <unused22>")
     assert [(k, n) for _, _, k, n in found] == [("expr", "joy"), ("anim", "wave")]
+
+
+def test_annotate_human_readable():
+    assert tags.annotate("<unused11> that was so funny! <unused3> <unused22>") == (
+        "[animation_bounce] that was so funny! [expression_joy] [laugh]"
+    )
 
 
 def test_vocal_regex():
@@ -74,10 +91,8 @@ def test_vocal_regex():
 
 def test_grammar_summary_lists_every_tag():
     s = tags.grammar_summary()
-    for name in tags.EXPRESSIONS | tags.ANIMATIONS:
+    for name in tags.EXPRESSIONS | tags.ANIMATIONS | tags.VOCAL_TAGS:
         assert name in s
-    for v in tags.VOCAL_TAGS:
-        assert f"[{v}]" in s
 
 
 def test_grammar_hash_stable():
@@ -93,6 +108,7 @@ def test_placement_rule_documented():
 
 def test_norm_vocal():
     assert tags.norm_vocal("  Clear   Throat ") == "clear throat"
+    assert tags.norm_vocal("sush") == "shush"
     assert tags.is_vocal("[sigh]".strip("[]"))
 
 
@@ -108,8 +124,6 @@ _PROJECT_PY = [
 
 @pytest.mark.parametrize("path", _PROJECT_PY, ids=lambda p: str(p.relative_to(ROOT)))
 def test_no_other_module_defines_tag_sets(path):
-    # Legacy modules with their own (pre-grammar) avatar vocab are tracked here
-    # until they are retired; the reaction path must not use them.
     legacy = {"server.py", "legacy_text_path.py", "rachel_tools.py"}
     if path.name == "tags.py" or path.name in legacy:
         pytest.skip("tags.py itself / legacy text path")

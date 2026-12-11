@@ -76,12 +76,10 @@ Optional:
 git clone https://github.com/West-Ben/SLMvtuberCoHost.git
 cd SLMvtuberCoHost
 
-python -m venv .venv
-.venv\Scripts\activate
-
-# PyTorch first, matching your CUDA version (this is CUDA 12.1):
-pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu121
-pip install -r requirements.txt
+# Creates .venv here (packages, pip cache and temp files stay on this drive):
+# CUDA torch first, then requirements.txt with constraints.txt, then chatterbox-tts --no-deps.
+powershell -ExecutionPolicy Bypass -File setup_venv.ps1          # -Cuda cu126 etc. for other GPUs/drivers
+# start.py switches to .venv by itself; to run other scripts: .venv\Scripts\activate
 
 copy .env.example .env
 ```

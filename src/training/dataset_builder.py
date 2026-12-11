@@ -66,9 +66,8 @@ def eval_sessions(eval_path: Path = EVAL_SET_PATH) -> set[str]:
 def pick_nights(nights: list[str], reg: dict, k: int) -> tuple[list[str], list[str]]:
     """(new nights, nights already in promoted adapters)."""
     promoted = [a for a in reg["adapters"] if a.get("status") == "promoted"]
-    baked = sorted({n for a in promoted for n in (a.get("data_range") or {}).get("nights", [])})
-    cur = registry.get(reg, reg.get("current"))
-    last_end = ((cur or {}).get("data_range") or {}).get("end")
+    baked = sorted({n for a in promoted for n in registry.data_range(a).get("nights", [])})
+    last_end = registry.data_range(registry.get(reg, reg.get("current"))).get("end")
     new = [n for n in nights if last_end is None or n > last_end]
     if not new:
         new = nights[-k:]

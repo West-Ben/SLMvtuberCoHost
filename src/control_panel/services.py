@@ -76,7 +76,7 @@ def http_ok(url: str, timeout: float = 1.5) -> bool:
 
 
 def llm_port() -> int:
-    url = env_file_values().get("LLM_URL") or "http://localhost:8080/v1/chat/completions"
+    url = env_file_values().get("LLM_URL") or "http://127.0.0.1:8080/v1/chat/completions"
     return urlparse(url).port or 8080
 
 

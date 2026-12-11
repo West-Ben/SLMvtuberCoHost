@@ -105,10 +105,27 @@ def check_parser_tests(r: Report):
 
 
 def check_serving(r: Report):
-    base, _ = orch._model_base_url()
+    base, token = orch._model_base_url()
     if orch._transport() != "completion":
-        r.add("WARN", "serving", f"transport={orch._transport()} direct={orch._direct_mode} — "
+        r.add("WARN", "serving", f"backend={orch._backend} transport={orch._transport()} — "
                                  "exact-prompt path not in use; adapter not checked")
+        if orch._backend != "llamacpp":
+            name = orch._backend_label()
+            url, _, model = orch._backend_endpoint()
+            if not url:
+                r.add("FAIL", name, f"no URL set ({'HF_URL' if orch._backend == 'hf' else 'LMSTUDIO_URL'})")
+                return
+            try:
+                resp = requests.get(f"{base}/v1/models", headers={"Authorization": f"Bearer {token}"}, timeout=10)
+                resp.raise_for_status()
+                ids = [m.get("id") for m in resp.json().get("data", [])]
+                if model and ids and model not in ids:
+                    r.add("WARN", name, f"{base} up, but model {model!r} not in {ids[:5]}")
+                else:
+                    r.add("PASS", name, f"{base} model={model or '(server default)'}")
+            except Exception as e:
+                r.add("FAIL", name, f"{base} unreachable ({e.__class__.__name__}) — a scaled-to-zero HF "
+                                   "endpoint can take minutes to wake")
         return
     try:
         requests.get(f"{base}/health", timeout=3).raise_for_status()
@@ -210,15 +227,18 @@ def dry_reaction(r: Report):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Start-of-stream preflight")
-    ap.add_argument("--direct", action="store_true", help="check the HF endpoint path instead of local llama.cpp")
+    ap.add_argument("--direct", action="store_true", help="check the HF endpoint (overrides MODEL_BACKEND)")
     ap.add_argument("--skip-dry-run", action="store_true")
     ap.add_argument("--serve-cmd", action="store_true", help="print the llama-server command and exit")
     a = ap.parse_args()
     if a.serve_cmd:
         print(serve_cmd())
         return 0
-    orch._direct_mode = a.direct
-    print(f"Rachel preflight — mode={REACTION_MODE} transport={orch._transport()} lead={LEAD_S}s\n")
+    if a.direct:
+        orch._backend = "hf"
+    orch._direct_mode = orch._backend == "hf"
+    print(f"Rachel preflight — mode={REACTION_MODE} backend={orch._backend} "
+          f"transport={orch._transport()} lead={LEAD_S}s\n")
     r = Report()
     check_versions(r)
     check_parser_tests(r)

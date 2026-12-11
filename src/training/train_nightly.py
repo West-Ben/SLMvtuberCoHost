@@ -27,6 +27,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent
@@ -98,6 +99,14 @@ def _read(path: Path) -> list[dict]:
     return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
 
 
+def worst_case_row(rows: list[dict]) -> dict:
+    """Pick the heaviest row for VRAM probing: most frames, breaking ties by longest text."""
+    return max(
+        rows,
+        key=lambda ex: (len(ex.get("images") or ()), len(ex.get("prompt", "")) + len(ex.get("completion", ""))),
+    )
+
+
 # ─── Training ─────────────────────────────────────────────
 
 def load_model(base: str, r: int, seed: int):
@@ -116,7 +125,7 @@ def load_model(base: str, r: int, seed: int):
     return model, processor
 
 
-def check(processor, rows: list[dict], image_root: Path, max_len: int):
+def check(processor, rows: list[dict], image_root: Path, max_len: int, model=None):
     col = ReactionCollator(processor, image_root, max_len)
     ex = rows[0]
     enc = col.encode(ex)
@@ -124,15 +133,47 @@ def check(processor, rows: list[dict], image_root: Path, max_len: int):
     labels = enc["labels"][0].tolist()
     trained = [t for t, l in zip(ids, labels) if l != IGNORE_INDEX]
     image_token_id = getattr(processor, "image_token_id", None)
-    print(json.dumps({
+    report = {
         "id": ex.get("id"), "tokens": len(ids), "trained_tokens": len(trained),
         "images": len(ex["images"]), "has_pixel_values": "pixel_values" in enc,
         "image_tokens": ids.count(image_token_id) if image_token_id is not None else None,
         "response_marker_ids": col.response_ids,
         "trained_text": col.tok.decode(trained),
-    }, indent=2))
+    }
     if ex["images"] and image_token_id is not None and ids.count(image_token_id) <= len(ex["images"]):
+        print(json.dumps(report, indent=2))
         raise SystemExit("image placeholders were not expanded by the processor — check IMAGE_TOKEN vs processor")
+    if model is not None:
+        import torch
+        from unsloth import FastVisionModel
+        worst = worst_case_row(rows)
+        w_enc = col.encode(worst)
+        FastVisionModel.for_training(model)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+        device = next(model.parameters()).device
+        w_batch = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in w_enc.items()}
+        t0 = time.perf_counter()
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=torch.cuda.is_available()):
+            loss = model(**w_batch).loss
+        loss.backward()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        step_s = time.perf_counter() - t0
+        peak_bytes = torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0
+        peak_gb = round(peak_bytes / (1024 ** 3), 3)
+        model.zero_grad(set_to_none=True)
+        report["worst_case"] = {
+            "id": worst.get("id"),
+            "images": len(worst.get("images") or ()),
+            "tokens": int(w_enc["input_ids"].shape[1]),
+            "loss": round(float(loss.detach().item()), 4),
+            "fwd_bwd_s": round(step_s, 3),
+            "peak_vram_gb": peak_gb,
+            "under_13gb": peak_gb < 13.0,
+        }
+    print(json.dumps(report, indent=2))
 
 
 def train(args):
@@ -141,7 +182,7 @@ def train(args):
     rows = _read(run_dir / "train.jsonl")
     model, processor = load_model(args.base, args.r, args.seed)
     if args.check:
-        check(processor, rows, Path(args.image_root), args.max_len)
+        check(processor, rows, Path(args.image_root), args.max_len, model=model)
         return
 
     from datasets import Dataset
@@ -155,6 +196,7 @@ def train(args):
         per_device_train_batch_size=1,
         gradient_accumulation_steps=args.grad_accum,
         num_train_epochs=args.epochs,
+        max_steps=args.max_steps,
         learning_rate=args.lr,
         lr_scheduler_type="linear",
         warmup_ratio=0.05,
@@ -177,7 +219,21 @@ def train(args):
         from transformers import Trainer, TrainingArguments
         trainer = Trainer(model=model, train_dataset=dataset, data_collator=collator,
                           args=TrainingArguments(**common))
+    t0 = time.perf_counter()
     stats = trainer.train()
+    elapsed_s = time.perf_counter() - t0
+    if args.max_steps > 0 or args.no_register:
+        import torch
+        peak_gb = round(torch.cuda.max_memory_allocated() / (1024 ** 3), 3) if torch.cuda.is_available() else 0.0
+        steps = max(int(getattr(stats, "global_step", 0) or args.max_steps), 1)
+        print(json.dumps({
+            "benchmark": True, "steps": steps, "elapsed_s": round(elapsed_s, 2),
+            "sec_per_step": round(elapsed_s / steps, 2),
+            "loss": round(float(stats.training_loss), 4),
+            "peak_vram_gb": peak_gb, "under_13gb": peak_gb < 13.0,
+        }, indent=2))
+    if args.no_register:
+        return
 
     lora_dir = out_dir / "lora"
     model.save_pretrained(str(lora_dir))
@@ -224,6 +280,8 @@ if __name__ == "__main__":
     ap.add_argument("--max-len", type=int, default=DEFAULTS["max_len"])
     ap.add_argument("--seed", type=int, default=DEFAULTS["seed"])
     ap.add_argument("--trainer", choices=("sft", "hf"), default="sft")
+    ap.add_argument("--max-steps", type=int, default=-1, help="cap optimizer steps (e.g. 20 for timing benchmark)")
+    ap.add_argument("--no-register", action="store_true", help="skip saving/exporting/registering (for benchmarks)")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--export-gguf", action="store_true")
     a = ap.parse_args()

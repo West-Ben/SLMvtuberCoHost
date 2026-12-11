@@ -201,15 +201,68 @@ async def devices(keyword: str | None = None):
 
 @app.post("/api/settings/level-test")
 async def level_test(body: dict):
+    """{index} or {name}: name is a MIC_KEYWORD, resolved the way stt-server picks its mic."""
     try:
-        return await run_in_threadpool(settings_mod.level_test, int(body["index"]), float(body.get("seconds", 3)))
+        idx = int(body["index"]) if "index" in body else await run_in_threadpool(settings_mod.mic_index, str(body["name"]))
+        return await run_in_threadpool(settings_mod.level_test, idx, float(body.get("seconds", 3)))
     except Exception as e:
         raise HTTPException(400, f"could not record: {e}")
+
+
+@app.post("/api/settings/voice-test")
+async def voice_test(body: dict):
+    """Synthesize one line with server.py and play it through obs_bridge's real playback path
+    (the saved SPEAKER_DEVICE_NAME + VB-Cable) — the end-to-end check for Rachel's audio."""
+    from config import TTS_SPEAK_PORT
+    base = f"http://127.0.0.1:{TTS_SPEAK_PORT}"
+    text = str(body.get("text") or "testing, can you hear me?")[:200]
+
+    def go():
+        clip = requests.post(f"{base}/synth", json={"text": text}, timeout=60).json()
+        r = requests.post(f"{base}/play-clip", json={"clip_id": clip["clip_id"]}, timeout=60)
+        return {"text": text, "duration_s": clip.get("duration_s"), "play": r.json() if r.ok else r.text[:300]}
+    try:
+        return await run_in_threadpool(go)
+    except (requests.RequestException, KeyError, ValueError) as e:
+        raise HTTPException(502, f"tts/bridge not reachable or failed: {e}")
+
+
+@app.post("/api/settings/output-test")
+async def output_test(body: dict):
+    """{name}: a SPEAKER_DEVICE_NAME value ("" = Windows default) → chime on that device."""
+    try:
+        return await run_in_threadpool(settings_mod.output_test, str(body.get("name") or ""))
+    except Exception as e:
+        raise HTTPException(400, f"could not play: {e}")
 
 
 @app.get("/api/settings/persona")
 def persona():
     return {"files": settings_mod.persona_files()}
+
+
+@app.get("/api/settings/system-prompt")
+def get_system_prompt():
+    return settings_mod.system_prompt()
+
+
+@app.post("/api/settings/system-prompt")
+def save_system_prompt(body: dict):
+    res = settings_mod.save_system_prompt(str(body.get("text") or ""))
+    if res.get("error"):
+        raise HTTPException(400, res["error"])
+    if res["changed"]:
+        bus.publish("panel", f"[settings] SYSTEM_PROMPT.md saved — prompt_version {res['prompt_version']}")
+        sup.mark_restart_required(["orchestrator"])   # the engine loads the prompt at startup
+    return res
+
+
+@app.get("/api/settings/system-prompt/backup")
+def system_prompt_backup(name: str):
+    try:
+        return {"name": name, "text": settings_mod.system_prompt_backup(name)}
+    except FileNotFoundError:
+        raise HTTPException(404, "no such backup")
 
 
 @app.get("/api/settings/file-exists")

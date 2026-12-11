@@ -50,6 +50,7 @@ from training import training_logger as tl   # noqa: E402
 from training import row_prompt              # noqa: E402
 
 REVIEW_MODEL   = "claude-opus-5-5"
+STAGE_B_ABORT_AFTER = 3     # identical consecutive Stage B errors → abort the run (exit 1)
 REVIEW_EFFORT  = "medium"
 NIGHTLY_CAP    = 150
 EDIT_MIN_SIMILARITY = 0.75
@@ -73,6 +74,8 @@ ASSISTANT_PATTERNS = [re.compile(p, re.IGNORECASE) for p in (
 PARSE_REJECT_FLAGS = {"empty", "parser_error", "leak"}
 GRAMMAR_CODES = {"too_many_beats", "tag_mid_phrase", "chunk_too_short"}
 EXCLUDE_FLAGS = tl.EXCLUDE_FLAGS
+REVIEW_FLAGS = ("unsafe", "toxic_chat", "factual_error", "off_stance", "self_reference")
+REJECT_FLAGS = {"off_stance", "self_reference"}   # persona errors: never train, but not excluded like unsafe
 SCORE_KEYS = ("persona", "humor", "opinion_strength", "groundedness", "tag_quality", "non_assistant")
 
 REVIEW_SCHEMA = {
@@ -84,7 +87,7 @@ REVIEW_SCHEMA = {
             "required": list(SCORE_KEYS),
             "additionalProperties": False,
         },
-        "flags": {"type": "array", "items": {"type": "string", "enum": ["unsafe", "toxic_chat", "factual_error", "off_stance"]}},
+        "flags": {"type": "array", "items": {"type": "string", "enum": list(REVIEW_FLAGS)}},
         "verdict": {"type": "string", "enum": ["accept", "minor_edit", "reject"]},
         "edited_output": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "edit_reason": {"anyOf": [{"type": "string"}, {"type": "null"}]},
@@ -119,8 +122,8 @@ def jaccard(a: set, b: set) -> float:
 
 
 def token_similarity(a: str, b: str) -> float:
-    """Normalized token similarity of two raw outputs (tags count as tokens)."""
-    tok = lambda s: re.findall(r"\{[^{}]*\}|\[[^\[\]]*\]|[a-z0-9']+", s.lower())
+    """Normalized token similarity of two raw outputs (single-token slots count as tokens)."""
+    tok = lambda s: re.findall(r"<unused\d+>|\[[^\[\]]*\]|[a-z0-9']+", s.lower())
     return difflib.SequenceMatcher(None, tok(a), tok(b)).ratio()
 
 
@@ -229,7 +232,7 @@ def status_for(review: dict) -> str:
     flags = set(review.get("flags") or [])
     if flags & EXCLUDE_FLAGS:
         return "excluded"
-    if "off_stance" in flags:
+    if flags & REJECT_FLAGS:
         return "rejected"
     if review.get("verdict") in ("accept", "minor_edit"):
         return "accepted"
@@ -303,19 +306,28 @@ def review_cli(row: dict, system: str, batch_note: str = "") -> dict:
          "--allowedTools", "Read", "--add-dir", str(ROOT)],
         input=prompt, capture_output=True, text=True, encoding="utf-8", timeout=600, shell=sys.platform == "win32",
     )
-    if out.returncode != 0:
-        raise RuntimeError(f"claude -p failed: {out.stderr[:300]}")
-    result = json.loads(out.stdout).get("result", "")
-    m = re.search(r"\{.*\}", result, re.DOTALL)
-    if not m:
+    # --output-format json reports API errors on stdout ({"is_error": true, "result": ...}), not stderr.
+    try:
+        payload = json.loads(out.stdout)
+    except ValueError:
+        payload = {}
+    payload = payload if isinstance(payload, dict) else {}
+    result = payload.get("result", "")
+    if out.returncode != 0 or payload.get("is_error"):
+        raise RuntimeError(f"claude -p failed: {(result or out.stderr or out.stdout).strip()[:300]}")
+    # Decode the first complete object only — a greedy {.*} also swallows any trailing
+    # text containing "}" and fails with "Extra data".
+    start = result.find("{")
+    if start < 0:
         raise ValueError(f"no JSON in claude -p result: {result[:200]}")
-    return json.loads(m.group(0))
+    obj, _ = json.JSONDecoder().raw_decode(result, start)
+    return obj
 
 
 def _validate_review(review: dict) -> dict:
     review.setdefault("flags", [])
     review.setdefault("scores", {})
-    review["flags"] = [f for f in review["flags"] if f in ("unsafe", "toxic_chat", "factual_error", "off_stance")]
+    review["flags"] = [f for f in review["flags"] if f in REVIEW_FLAGS]
     if review.get("verdict") not in ("accept", "minor_edit", "reject", "needs_human"):
         review["verdict"] = "reject"
     return review
@@ -479,6 +491,7 @@ def run(dates: list[str], backend: str = "api", limit: int | None = None, stage_
 
     counts: dict[str, int] = defaultdict(int)
     reviewed_now = 0
+    same_err, last_err = 0, None
     for r in night_rows:
         if r.get("human"):
             counts[f"human_{r['human']}"] += 1          # human marks bypass Stage B
@@ -507,7 +520,16 @@ def run(dates: list[str], backend: str = "api", limit: int | None = None, stage_
         except Exception as e:
             counts["stage_b_error"] += 1
             print(f"  [B] {r['id']} error: {e}")
+            # The same error several times in a row is a setup problem (CLI version, auth, model id),
+            # not a bad row — stop instead of burning through the whole night.
+            same_err = same_err + 1 if str(e) == last_err else 1
+            last_err = str(e)
+            if same_err >= STAGE_B_ABORT_AFTER:
+                counts["stage_b_aborted"] = 1
+                print(f"  [B] aborting: {same_err} identical Stage B errors in a row")
+                break
             continue
+        same_err, last_err = 0, None
         reviewed_now += 1
         if soft and review.get("verdict") == "accept":
             review = {**review, "verdict": "reject", "downgraded_from": "accept", "downgrade_reason": reason}
@@ -550,4 +572,5 @@ if __name__ == "__main__":
     a = ap.parse_args()
     today = datetime.now()
     dates = a.date or [(today - timedelta(days=1)).strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d")]
-    run(dates, a.backend, a.limit, a.stage_a_only, a.force, a.dry_run)
+    report = run(dates, a.backend, a.limit, a.stage_a_only, a.force, a.dry_run)
+    sys.exit(1 if report.get("stage_b_aborted") else 0)

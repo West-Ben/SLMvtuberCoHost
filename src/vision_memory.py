@@ -750,7 +750,7 @@ def near_dupe_clusters(frame_paths: list[str], sim: float = 0.95, embedder=None,
 
 # ─── CLI ──────────────────────────────────────────────────
 
-VMEM_HTTP = f"http://localhost:{TTS_SPEAK_PORT}"
+VMEM_HTTP = f"http://127.0.0.1:{TTS_SPEAK_PORT}"
 
 
 def _server_stats(timeout: float = 0.5) -> dict | None:

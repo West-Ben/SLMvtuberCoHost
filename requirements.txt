@@ -1,6 +1,20 @@
-# Runtime (live pipeline). Install torch/torchaudio for your CUDA version first:
-#   pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu121
-chatterbox-tts==0.1.7
+# Install with setup_venv.ps1 (creates .venv, CUDA torch first, then this file with
+# constraints.txt, then chatterbox-tts --no-deps). By hand, inside the venv:
+#   pip install torch==2.10.0 torchaudio==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128
+#   pip install -r requirements.txt -c constraints.txt
+#   pip install --no-deps chatterbox-tts==0.1.7
+
+# chatterbox-tts==0.1.7 runtime deps (it pins torch 2.6 / numpy<2, so it's installed --no-deps)
+s3tokenizer==0.3.0
+diffusers==0.29.0
+resemble-perth==1.0.1
+conformer==0.3.2
+pykakasi==2.3.0
+pyloudnorm==0.1.1
+omegaconf==2.3.0
+setuptools<81   # resemble-perth's watermarker imports pkg_resources (removed in setuptools 81); without it Chatterbox crashes
+
+# Runtime (live pipeline)
 fastmcp==3.2.4
 fastapi==0.136.3
 uvicorn==0.36.0
@@ -19,10 +33,13 @@ soundfile==0.13.1
 PyAudio==0.2.14
 PyAudioWPatch==0.2.12.8
 pyrnnoise==0.4.3
+audiolab==0.5.1   # pyrnnoise 0.4.3 calls Graph(rate=...), which audiolab 0.5.2 removed (it doesn't pin it)
+av==14.2.0        # audiolab 0.5.1 needs av.option (gone in av 18); 14.2 is the newest 14.x with a Windows cp311 wheel
 silero-vad==6.2.1
 obsws-python==1.8.0
 websocket-client==1.8.0
 chromadb==0.4.14
+posthog==3.0.2    # chromadb 0.4.14's telemetry calls capture() the 3.x way; newer posthog logs an error on every query
 huggingface_hub>=0.23
 # Vision memory embedder (SigLIP2 needs transformers >= 4.49). The training env
 # below shares this pin; Unsloth / Gemma 4 need a much newer transformers anyway.
@@ -32,6 +49,7 @@ anthropic==0.109.1
 
 # Training (offline nightly loop)
 unsloth==2026.5.2
+unsloth_zoo==2026.5.1   # released with unsloth 2026.5.2; unpinned, pip picks a far newer zoo
 trl==0.24.0
 peft==0.19.1
 datasets==3.6.0
