@@ -132,14 +132,81 @@ def test_degrades_without_raising(raw, steps, flag):
 def test_no_speak_and_no_vocal_is_noop(raw):
     p = parse(raw)
     assert p.is_noop and p.steps == []
+    assert not p.is_blank and not p.has_audio and not p.has_action
     assert "empty" in p.flags
+
+
+def test_blank_sentinel_pure_and_act_only():
+    pure = parse("<unused31>")
+    assert pure.steps == []
+    assert pure.flags == []
+    assert pure.is_blank is True
+    assert pure.has_audio is False
+    assert pure.has_action is False
+    assert pure.is_noop is True
+
+    nod = parse("<unused21><unused31>")
+    assert nod.steps == [Act(anim="nod")]
+    assert nod.flags == []
+    assert nod.is_blank is True
+    assert nod.has_audio is False
+    assert nod.has_action is True
+    assert nod.is_noop is False
+
+    combo = parse("<unused3><unused21><unused31>")
+    assert combo.steps == [Act(expr="joy", anim="nod")]
+    assert combo.flags == []
+    assert combo.is_blank is True
+    assert combo.has_audio is False
+    assert combo.has_action is True
+    assert combo.is_noop is False
+
+    split = parse("<unused3><unused31><unused21>")
+    assert split.steps == [Act(expr="joy"), Act(anim="nod")]
+    assert split.is_blank is True
+    assert split.has_action is True
+    assert split.is_noop is False
+
+    for raw in ("  <unused31> . ! ", "<unused31><unused31>"):
+        p = parse(raw)
+        assert p.steps == [] and p.flags == []
+        assert p.is_blank is True and p.is_noop is True
+
+    unk = parse("<unused99><unused31>")
+    assert unk.steps == [] and unk.flags == ["unknown_tag:<unused99>"]
+    assert unk.is_blank is True and unk.is_noop is True
+
+
+@pytest.mark.parametrize("raw,steps", [
+    ("<unused31> hello", [Speak("hello")]),
+    ("<unused21><unused31>hello", [Act(anim="nod"), Speak("hello")]),
+    ("<unused22><unused31>", [Vocal("laugh")]),
+])
+def test_blank_combined_with_audio_has_audio(raw, steps):
+    p = parse(raw)
+    assert p.steps == steps
+    assert p.flags == []
+    assert p.is_blank is True
+    assert p.has_audio is True
+    assert p.is_noop is False
 
 
 def test_plan_is_json_serializable_and_round_trips():
     p = parse(EX1)
-    blob = json.dumps(p.to_dict())
+    d = p.to_dict()
+    assert "is_blank" not in d
+    blob = json.dumps(d)
     assert Plan.from_dict(json.loads(blob)) == p
     assert json.loads(blob)["steps"][1] == {"type": "act", "expr": "sad", "anim": "shrug"}
+
+    legacy = Plan.from_dict({"steps": [{"type": "speak", "text": "hi"}], "flags": []})
+    assert legacy.is_blank is False and legacy.steps == [Speak("hi")]
+
+    for raw in ("<unused31>", "<unused21><unused31>"):
+        bp = parse(raw)
+        bd = bp.to_dict()
+        assert bd["is_blank"] is True
+        assert Plan.from_dict(json.loads(json.dumps(bd))) == bp
 
 
 def test_text_property_is_spoken_order():
@@ -177,8 +244,11 @@ def test_fuzz_never_raises(seed):
             assert s.expr or s.anim
             assert s.expr is None or s.expr in tags.EXPRESSIONS
             assert s.anim is None or s.anim in tags.ANIMATIONS
-    if not any(isinstance(s, (Speak, Vocal)) for s in p.steps):
-        assert p.steps == []
+    if not p.has_audio:
+        if p.is_blank:
+            assert all(isinstance(s, Act) for s in p.steps)
+        else:
+            assert p.steps == []
 
 
 def test_orphan_channel_close_drops_leaked_thinking():

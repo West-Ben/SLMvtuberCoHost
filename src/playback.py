@@ -133,11 +133,12 @@ class Sequencer:
         self._pending_reset = None
         self.backend.act(self.reset_expr, None)
 
-    def _schedule_reset(self):
-        if self.reset_delay_s <= 0:
+    def _schedule_reset(self, min_delay_s: float = 0.0):
+        delay = max(self.reset_delay_s, min_delay_s)
+        if delay <= 0:
             self._reset()
         else:
-            self._pending_reset = self.call_later(self.reset_delay_s, self._reset)
+            self._pending_reset = self.call_later(delay, self._reset)
 
     # ── playback ──────────────────────────────────────────
     def play(self, plan: Plan) -> PlaybackTrace:
@@ -157,7 +158,7 @@ class Sequencer:
         steps = plan.steps
         clip_steps = [i for i, s in enumerate(steps) if not isinstance(s, Act)]
         clip_of = {i: n for n, i in enumerate(clip_steps)}
-        pre = self.presynth_factory([clip_text(steps[i]) for i in clip_steps], self.backend.synth)
+        pre = self.presynth_factory([clip_text(steps[i]) for i in clip_steps], self.backend.synth) if clip_steps else None
         t0 = self.clock()
         rel = lambda: self.clock() - t0
         free, lead_until = 0.0, 0.0
@@ -225,8 +226,8 @@ class Sequencer:
                 lead_until = T + self.lead_s
 
         trace.complete_t = round(free, 4)
-        if expr_set:
-            self._schedule_reset()
+        if expr_set and self.reset_expr:
+            self._schedule_reset(min_delay_s=0.0 if clip_steps else self.lead_s)
 
 
 # ─── server.py backend ────────────────────────────────────

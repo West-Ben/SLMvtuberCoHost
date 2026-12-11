@@ -36,6 +36,7 @@ pyrnnoise==0.4.3
 audiolab==0.5.1   # pyrnnoise 0.4.3 calls Graph(rate=...), which audiolab 0.5.2 removed (it doesn't pin it)
 av==14.2.0        # audiolab 0.5.1 needs av.option (gone in av 18); 14.2 is the newest 14.x with a Windows cp311 wheel
 silero-vad==6.2.1
+faster-whisper>=1.1.0
 obsws-python==1.8.0
 websocket-client==1.8.0
 chromadb==0.4.14

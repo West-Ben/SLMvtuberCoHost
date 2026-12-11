@@ -33,7 +33,8 @@ HF_URL            = os.getenv("HF_URL",   "")
 HF_TOKEN          = os.getenv("HF_TOKEN", "")
 HF_MODEL          = os.getenv("HF_MODEL", "")
 
-# Which server answers Rachel's reactions. STT keeps using local llama.cpp either way.
+# Which server answers Rachel's reactions. STT defaults to local faster-whisper
+# (keeps Rachel's KV cache hot), with STT_BACKEND=llamacpp as fallback.
 #   llamacpp = LLM_URL (exact prompt via /completion + per-request LoRA)
 #   lmstudio = LMSTUDIO_URL (OpenAI chat API)   hf = HF_URL endpoint (OpenAI chat API)
 MODEL_BACKENDS    = ("llamacpp", "lmstudio", "hf")
@@ -42,6 +43,14 @@ if MODEL_BACKEND not in MODEL_BACKENDS:
     MODEL_BACKEND = "llamacpp"
 LMSTUDIO_URL      = os.getenv("LMSTUDIO_URL",   "http://127.0.0.1:1234/v1/chat/completions")
 LMSTUDIO_MODEL    = os.getenv("LMSTUDIO_MODEL", "")   # model id as LM Studio lists it
+
+# Local STT backend (faster_whisper decouples STT from Rachel's llama-server KV cache)
+STT_BACKENDS       = ("faster_whisper", "llamacpp")
+STT_BACKEND        = (os.getenv("STT_BACKEND", "faster_whisper") or "faster_whisper").strip().lower()   # faster_whisper | llamacpp
+if STT_BACKEND not in STT_BACKENDS:
+    STT_BACKEND = "faster_whisper"
+STT_WHISPER_MODEL  = (os.getenv("STT_WHISPER_MODEL", "small.en") or "small.en").strip()   # Whisper model (e.g. small.en, base.en)
+STT_WHISPER_DEVICE = (os.getenv("STT_WHISPER_DEVICE", "cpu") or "cpu").strip().lower()    # cpu | cuda | auto
 
 CABLE_DEVICE_NAME   = os.getenv("CABLE_DEVICE_NAME",   "CABLE Input")   # VB-Audio → Warudo lip sync
 SPEAKER_DEVICE_NAME = os.getenv("SPEAKER_DEVICE_NAME", "")              # Rachel's speaker: "" = current Windows output · none = VB-Cable only · else name (missing → Windows output)
@@ -125,6 +134,7 @@ PERCEIVER_ENABLED  = os.getenv("PERCEIVER_ENABLED", "false").lower() in ("1", "t
 WINDOW_S          = float(os.getenv("WINDOW_S",     "10"))   # flush once elapsed AND VAD idle
 WINDOW_MAX_S      = float(os.getenv("WINDOW_MAX_S", "14"))   # hard max, flush even mid-utterance
 WINDOW_MIN_S      = float(os.getenv("WINDOW_MIN_S", "3"))    # earliest flush on direct chat/event
+WINDOW_SPEECH_SETTLE_S = float(os.getenv("WINDOW_SPEECH_SETTLE_S", "1.2") or "1.2")   # flush once speech stops & VAD idle
 WINDOW_FRAMES_MIN = int(os.getenv("WINDOW_FRAMES_MIN", "4"))
 WINDOW_FRAMES_MAX = int(os.getenv("WINDOW_FRAMES_MAX", "10"))
 WINDOW_FRAME_WIDTH = int(os.getenv("WINDOW_FRAME_WIDTH", "768"))   # downscale width for model frames

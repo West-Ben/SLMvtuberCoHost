@@ -32,6 +32,8 @@ class World:
         self.t += dt
 
     def rel(self):
+        if self.t0 is None:
+            self.t0 = self.t
         return round(self.t - self.t0, 6)
 
     # backend
@@ -239,6 +241,111 @@ def test_noop_plan_does_nothing():
     w = World({})
     trace = seq(w).play(parse("<unused3>"))
     assert w.events == [] and trace.entries == []
+
+
+def test_pure_blank_plan_does_nothing():
+    w = World({})
+    s = seq(w, presynth_factory=lambda *a: pytest.fail("presynth must not run for pure blank"))
+    trace = s.play(parse("<unused31>"))
+    assert w.events == [] and trace.entries == [] and trace.complete_t == 0.0
+
+
+def test_act_only_animation_fires_immediately_without_presynth_or_reset():
+    w = World({})
+    s = seq(w, presynth_factory=lambda *a: pytest.fail("presynth must not run for Act-only plan"))
+    trace = s.play(parse("<unused21><unused31>"))
+    assert w.events == [(0.0, "act", (None, "nod"))]
+    assert trace.complete_t == pytest.approx(0.0)
+    assert len(trace.entries) == 1
+    assert trace.entries[0]["step"] == {"type": "act", "expr": None, "anim": "nod"}
+    assert trace.entries[0]["actual_t"] == pytest.approx(0.0)
+    assert trace.entries[0]["clip_duration"] is None
+    w.run_timers(until=w.t + 10)
+    assert w.events == [(0.0, "act", (None, "nod"))]
+
+
+def test_act_only_expression_holds_for_lead_s_then_resets():
+    w = World({})
+    s = seq(w, presynth_factory=lambda *a: pytest.fail("presynth must not run for Act-only plan"))
+    trace = s.play(parse("<unused3><unused31>"))
+    assert w.events == [(0.0, "act", ("joy", None))]
+    assert trace.complete_t == pytest.approx(0.0)
+    w.run_timers(until=w.t + 0.5)
+    assert w.events == [(0.0, "act", ("joy", None))]
+    w.run_timers(until=w.t + 1.0)
+    assert w.events == [(0.0, "act", ("joy", None)), (1.0, "act", ("relaxed", None))]
+
+
+def test_act_only_expression_reset_cancelled_by_subsequent_play():
+    w = World({"okay next one now": 1.0})
+    presynth_calls = []
+
+    def tracking_presynth(texts, synth_fn):
+        presynth_calls.append(texts)
+        return w.presynth(texts, synth_fn)
+
+    s = seq(w, presynth_factory=tracking_presynth)
+    s.play(parse("<unused3><unused31>"))
+    assert presynth_calls == []
+    w.t += 0.5
+    w.t0 = None
+    s.play(parse("okay next one now"))
+    assert presynth_calls == [["okay next one now"]]
+    w.run_timers(until=w.t + 10)
+    resets = [e for e in w.events if e[1] == "act" and e[2] == ("relaxed", None)]
+    assert resets == []
+
+
+def test_act_only_multi_beat_spacing_and_reset():
+    w = World({})
+    s = seq(w, presynth_factory=lambda *a: pytest.fail("presynth must not run for multi-beat Act-only"))
+    trace = s.play(parse("<unused3><unused31><unused21>"))
+    assert w.events == [(0.0, "act", ("joy", None)), (1.0, "act", (None, "nod"))]
+    assert trace.complete_t == pytest.approx(1.0)
+    w.run_timers(until=w.t + 0.9)
+    assert w.events == [(0.0, "act", ("joy", None)), (1.0, "act", (None, "nod"))]
+    w.run_timers(until=w.t + 1.0)
+    assert w.events == [
+        (0.0, "act", ("joy", None)),
+        (1.0, "act", (None, "nod")),
+        (2.0, "act", ("relaxed", None)),
+    ]
+
+
+def test_act_only_expr_and_anim_together_schedules_reset():
+    w = World({})
+    s = seq(w, presynth_factory=lambda *a: pytest.fail("presynth must not run"))
+    trace = s.play(parse("<unused3><unused21><unused31>"))
+    assert w.events == [(0.0, "act", ("joy", "nod"))]
+    assert trace.complete_t == pytest.approx(0.0)
+    w.run_timers(until=w.t + 1.0)
+    assert w.events == [(0.0, "act", ("joy", "nod")), (1.0, "act", ("relaxed", None))]
+
+
+def test_act_only_reset_delay_gt_lead_and_empty_reset_expr():
+    w = World({})
+    s = seq(w, reset_delay_s=2.5, lead_s=1.0, presynth_factory=lambda *a: pytest.fail("no presynth"))
+    s.play(parse("<unused3><unused31>"))
+    w.run_timers(until=w.t + 1.5)
+    assert w.events == [(0.0, "act", ("joy", None))]
+    w.run_timers(until=w.t + 2.5)
+    assert w.events == [(0.0, "act", ("joy", None)), (2.5, "act", ("relaxed", None))]
+
+    w2 = World({})
+    s2 = seq(w2, reset_expr="", presynth_factory=lambda *a: pytest.fail("no presynth"))
+    s2.play(parse("<unused3><unused31>"))
+    w2.run_timers(until=w2.t + 10)
+    assert w2.events == [(0.0, "act", ("joy", None))] and w2.timers == []
+
+
+def test_rapid_act_only_followed_by_act_only_cancels_pending_reset():
+    w = World({})
+    s = seq(w, presynth_factory=lambda *a: pytest.fail("no presynth"))
+    s.play(parse("<unused3><unused31>"))
+    w.t += 0.4
+    s.play(parse("<unused21><unused31>"))
+    w.run_timers(until=w.t + 10)
+    assert w.events == [(0.0, "act", ("joy", None)), (0.4, "act", (None, "nod"))]
 
 
 # ─── Expression reset (decision C / E) ────────────────────

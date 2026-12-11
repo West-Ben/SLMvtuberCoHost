@@ -74,7 +74,7 @@ from rachel_tools import TOOLS
 from config import (
     REPO_ROOT, ADAPTER_REGISTRY, ROWS_DIR,
     REACTION_MODE, REACTION_TRANSPORT, LEAD_S,
-    WINDOW_S, WINDOW_MAX_S, WINDOW_MIN_S, WINDOW_FRAMES_MIN, WINDOW_FRAMES_MAX,
+    WINDOW_S, WINDOW_MAX_S, WINDOW_MIN_S, WINDOW_SPEECH_SETTLE_S, WINDOW_FRAMES_MIN, WINDOW_FRAMES_MAX,
     WINDOW_POLL_S, VAD_STALE_S, ECHO_SIMILARITY, REACTION_HISTORY_PAIRS,
     REACTION_MAX_TOKENS, REACTION_SAMPLING,
     ORCHESTRATOR_PORT,
@@ -887,8 +887,10 @@ class WindowAccumulator:
     """
 
     def __init__(self, window_s=WINDOW_S, max_s=WINDOW_MAX_S, min_s=WINDOW_MIN_S,
-                 silence_s=SILENCE_THRESHOLD, clock=time.time):
+                 silence_s=SILENCE_THRESHOLD, speech_settle_s=WINDOW_SPEECH_SETTLE_S,
+                 clock=time.time):
         self.window_s, self.max_s, self.min_s, self.silence_s = window_s, max_s, min_s, silence_s
+        self.speech_settle_s = speech_settle_s
         self.clock = clock
         self._lock = threading.Lock()
         self.start = clock()
@@ -915,7 +917,8 @@ class WindowAccumulator:
             self.chat.append({"t": t, "user": user, "text": text})
             self.direct = self.direct or direct
 
-    def poll(self, *, vad_idle: bool, busy: bool, quiet_for: float, stream_active=lambda: True) -> str | None:
+    def poll(self, *, vad_idle: bool, busy: bool, quiet_for: float,
+             stream_active=lambda: True, vad_idle_since: float | None = None) -> str | None:
         now = self.clock()
         with self._lock:
             has_content = bool(self.speech or self.chat)
@@ -929,6 +932,11 @@ class WindowAccumulator:
                     return "direct"
                 if age >= self.max_s:
                     return "hard_max"
+                if self.speech and vad_idle and self.speech_settle_s is not None:
+                    last_speech_t = max(s["t"] for s in self.speech)
+                    settle_ref = max(last_speech_t, vad_idle_since) if vad_idle_since is not None else last_speech_t
+                    if now - settle_ref >= self.speech_settle_s:
+                        return "speech_settle"
                 if age >= self.window_s and vad_idle:
                     return "window"
                 return None
@@ -1027,6 +1035,7 @@ class ReactionEngine:
             busy=self.busy or self.mute_fn(),
             quiet_for=now - self.last_spoke_at,
             stream_active=self.stream_active_fn,
+            vad_idle_since=(self._vad_ts if (not self._vad_speaking and self._vad_ts > 0) else None),
         )
         if not reason:
             return None
@@ -1110,7 +1119,9 @@ class ReactionEngine:
                 record["playback_trace"] = trace.to_dict() if trace is not None else None
             except Exception as e:
                 log.error(f"[react] playback failed: {e}")
-            self._recent_spoken.append(plan.text)
+        if plan.has_audio:
+            if plan.text:
+                self._recent_spoken.append(plan.text)
             self.last_spoke_at = self.clock()
 
         row_id = None

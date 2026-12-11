@@ -22,7 +22,8 @@ def test_vocabularies_match_spec():
         "sigh", "groan", "chuckle", "gasp", "laugh",
         "sniff", "cough", "shush", "clear throat",
     }
-    assert len(tags.SLOT_MAP) == 31
+    assert len(tags.SLOT_MAP) == 32
+    assert tags.BLANK_SLOT == "<unused31>"
     assert tags.SLOT_MAP["<unused0>"] == ("expr", "concern")
     assert tags.SLOT_MAP["<unused3>"] == ("expr", "joy")
     assert tags.SLOT_MAP["<unused11>"] == ("anim", "bounce")
@@ -31,6 +32,10 @@ def test_vocabularies_match_spec():
     assert tags.SLOT_MAP["<unused22>"] == ("vocal", "laugh")
     assert tags.SLOT_MAP["<unused29>"] == ("vocal", "clear throat")
     assert tags.SLOT_MAP["<unused30>"] == ("vocal", "shush")
+    assert tags.SLOT_MAP["<unused31>"] == ("control", "blank")
+    assert tags.resolve_slot("<unused31>") == ("control", "blank")
+    assert tags.slot_for("control", "blank") == "<unused31>"
+    assert tags.ACTION_TO_SLOT[("control", "blank")] == "<unused31>"
 
 
 def test_neutral_aliases_to_relaxed_by_default():
@@ -69,20 +74,28 @@ def test_aliases_point_at_real_tags():
     ("no tags here", False),
     ("<unused3>", True),
     ("<unused25> <unused1> again?", False),   # vocal slot is spoken content, so expr slot is mid-line
+    ("<unused21><unused31>", True),
+    ("<unused31>", False),
+    ("<unused3><unused21><unused31>", True),
+    ("hello <unused21><unused31>", False),
 ])
 def test_is_leading_only(text, expected):
     assert tags.is_leading_only(text) is expected
 
 
 def test_find_tags_order_and_kinds():
-    found = tags.find_tags("a <unused3> b <unused16> c <unused22>")
+    found = tags.find_tags("a <unused3> b <unused16> c <unused22> d <unused31>")
     assert [(k, n) for _, _, k, n in found] == [("expr", "joy"), ("anim", "wave")]
+    assert tags.BODY_SLOT_RE.findall("<unused3> <unused21> <unused22> <unused31>") == ["<unused3>", "<unused21>"]
+    assert tags.VOCAL_SLOT_RE.findall("<unused22> <unused31>") == ["<unused22>"]
 
 
 def test_annotate_human_readable():
     assert tags.annotate("<unused11> that was so funny! <unused3> <unused22>") == (
         "[animation_bounce] that was so funny! [expression_joy] [laugh]"
     )
+    assert tags.annotate("<unused31>") == "[blank]"
+    assert tags.annotate("<unused21><unused31>") == "[animation_nod][blank]"
 
 
 def test_vocal_regex():
@@ -96,8 +109,20 @@ def test_grammar_summary_lists_every_tag():
 
 
 def test_grammar_hash_stable():
+    import hashlib
     assert tags.grammar_hash() == tags.grammar_hash()
     assert re.fullmatch(r"[0-9a-f]{12}", tags.grammar_hash())
+    expected_blob = "|".join([
+        ",".join(tags.EXPRESSION_ORDER),
+        ",".join(tags.ANIMATION_ORDER),
+        ",".join(tags.VOCAL_ORDER),
+        tags.BLANK_SLOT,
+        ",".join(f"{k}>{v}" for k, v in sorted(tags.TAG_ALIASES.items())),
+        tags.DEFAULT_EXPRESSION,
+        str(tags.MAX_ACT_GROUPS),
+        "single-token-slots-v4",
+    ])
+    assert tags.grammar_hash() == hashlib.sha256(expected_blob.encode("utf-8")).hexdigest()[:12]
 
 
 def test_placement_rule_documented():

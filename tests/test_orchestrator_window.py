@@ -44,7 +44,7 @@ def poll(a, vad_idle=True, busy=False, quiet_for=0.0, active=True):
 
 
 def test_flush_after_window_when_vad_idle():
-    c = Clock(); a = acc(c)
+    c = Clock(); a = acc(c, speech_settle_s=None)
     a.add_speech("hi")
     c.advance(9.9); assert poll(a) is None
     c.advance(0.2); assert poll(a) == "window"
@@ -93,7 +93,7 @@ def test_frames_only_silence_path_rate_limited_by_threshold():
 
 
 def test_empty_window_slides_and_first_remark_gets_follow_up_time():
-    c = Clock(); a = acc(c)
+    c = Clock(); a = acc(c, speech_settle_s=None)
     c.advance(100); poll(a)
     assert c() - a.start == pytest.approx(10)
     a.add_speech("late")                     # start pulled to t - (window - min) = t - 7
@@ -102,7 +102,7 @@ def test_empty_window_slides_and_first_remark_gets_follow_up_time():
 
 
 def test_flush_resets_window():
-    c = Clock(); a = acc(c)
+    c = Clock(); a = acc(c, speech_settle_s=None)
     a.add_speech("x"); c.advance(10.5)
     w = a.flush(poll(a))
     assert w.reason == "window" and a.start == c() and not a.speech and not a.direct
@@ -113,6 +113,67 @@ def test_flush_resets_window():
 ])
 def test_input_kind(speech, chat, kind):
     assert orch.input_kind(speech, chat) == kind
+
+
+def test_speech_settle_flushes_after_default_settle_when_vad_idle():
+    c = Clock(); a = acc(c)
+    assert a.speech_settle_s == pytest.approx(1.2)
+    a.add_speech("hi there")
+    c.advance(1.1); assert poll(a) is None
+    c.advance(0.2); assert poll(a) == "speech_settle"
+
+
+def test_speech_settle_never_cuts_off_active_vad_and_respects_vad_idle_since():
+    c = Clock(); a = acc(c)
+    a.add_speech("still talking")
+    c.advance(5.0)
+    assert a.poll(vad_idle=False, busy=False, quiet_for=0.0, vad_idle_since=None) is None
+    # VAD went idle 0.5 s ago — must wait the full 1.2 s after vad_idle_since
+    assert a.poll(vad_idle=True, busy=False, quiet_for=0.0, vad_idle_since=c() - 0.5) is None
+    idle_since = c() - 0.5
+    c.advance(0.8)
+    assert a.poll(vad_idle=True, busy=False, quiet_for=0.0, vad_idle_since=idle_since) == "speech_settle"
+    # If VAD stays active indefinitely, hard_max still wins at max_s
+    c.advance(10.0)
+    assert a.poll(vad_idle=False, busy=False, quiet_for=0.0, vad_idle_since=None) == "hard_max"
+
+
+def test_speech_after_vad_idle_since_delays_speech_settle():
+    c = Clock(1000.0); a = acc(c)
+    vad_idle_since = 1000.0
+    c.advance(2.0)
+    a.add_speech("late speech")                      # last_speech_t = 1002.0 > vad_idle_since
+    c.advance(1.1)
+    assert a.poll(vad_idle=True, busy=False, quiet_for=0.0, vad_idle_since=vad_idle_since) is None
+    c.advance(0.2)
+    assert a.poll(vad_idle=True, busy=False, quiet_for=0.0, vad_idle_since=vad_idle_since) == "speech_settle"
+
+
+def test_speech_settle_zero_flushes_immediately_vs_none():
+    c = Clock(1000.0)
+    a0 = acc(c, speech_settle_s=0.0)
+    a0.add_speech("instant")
+    assert poll(a0) == "speech_settle"
+
+    a_none = acc(c, speech_settle_s=None)
+    a_none.add_speech("wait")
+    c.advance(9.9); assert poll(a_none) is None
+    c.advance(0.2); assert poll(a_none) == "window"
+
+
+def test_direct_chat_plus_speech_precedence_around_min_s():
+    c = Clock(1000.0)
+    a1 = acc(c)
+    a1.add_speech("hey")
+    a1.add_chat("v", "yo", direct=True)
+    c.advance(1.3)                                   # age=1.3 < min_s=3.0, speech settled
+    assert poll(a1) == "speech_settle"
+
+    a2 = acc(c)
+    a2.add_speech("hey")
+    a2.add_chat("v", "yo", direct=True)
+    c.advance(3.1)                                   # age=3.1 >= min_s=3.0 -> "direct" wins
+    assert poll(a2, vad_idle=False) == "direct"
 
 
 # ─── ReactionEngine fixture replay ────────────────────────
@@ -518,3 +579,115 @@ def test_vmem_recall_http_adapter(monkeypatch):
     monkeypatch.setattr(orch.requests, "post", lambda *a, **k: R({"ready": False, "results": []}))
     assert orch._vmem_recall(fw, "live-x", 1000.0) is None
     assert orch._vmem_recall({"frames": [], "crops": []}, "live-x", 1.0) is None
+
+
+# ─── Phase 1: vad_idle_since, pure BLANK, and silent Act-only ────
+
+def test_reaction_engine_tracks_vad_idle_since():
+    c = Clock(1000.0)
+    eng = orch.ReactionEngine(system="s", model_fn=lambda t: "ok", frames_fn=lambda s: {},
+                              player=FakeSpeaker(), row_logger=FakeLogger(), clock=c)
+    eng.on_vad(True)
+    eng.on_speech("hey rachel")
+    c.advance(5.0)
+    assert eng.tick() is None                       # speaking still active
+    eng.on_vad(False)
+    c.advance(0.6)
+    assert eng.tick() is None                       # only 0.6s since vad_idle_since
+    c.advance(0.7)
+    rec = eng.tick()
+    assert rec is not None and rec["flush_reason"] == "speech_settle"
+
+
+def test_pure_blank_logs_without_playback_or_updating_spoke_state():
+    c = Clock(1000.0)
+    sp, lg = FakeSpeaker(), FakeLogger()
+    eng = orch.ReactionEngine(system="s", model_fn=lambda t: "<unused31>", frames_fn=lambda s: {},
+                              player=sp, row_logger=lg, clock=c)
+    initial_spoke = eng.last_spoke_at
+    eng.on_speech("hmm")
+    c.advance(1.5)
+    rec = eng.tick()
+    assert rec is not None
+    assert rec["plan"]["is_blank"] is True and rec["parse_flags"] == []
+    assert rec["playback_trace"] is None
+    assert sp.calls == []
+    assert len(lg.rows) == 1 and lg.rows[0]["raw_output"] == "<unused31>"
+    assert lg.rows[0]["playback_trace"] is None
+    assert eng.last_spoke_at == initial_spoke
+    assert list(eng._recent_spoken) == []
+
+
+def test_silent_act_only_fires_warudo_without_updating_spoke_state():
+    c = Clock(1000.0)
+    sp, lg = FakeSpeaker(), FakeLogger()
+    eng = orch.ReactionEngine(system="s", model_fn=lambda t: "<unused21><unused31>", frames_fn=lambda s: {},
+                              player=sp, row_logger=lg, clock=c)
+    initial_spoke = eng.last_spoke_at
+    eng.on_speech("yeah makes sense")
+    c.advance(1.5)
+    rec = eng.tick()
+    assert rec is not None
+    assert rec["plan"]["is_blank"] is True and rec["parse_flags"] == []
+    assert sp.calls == [(0.0, "act", None, "nod")]
+    assert rec["playback_trace"] is not None
+    assert len(rec["playback_trace"]["entries"]) == 1
+    assert lg.rows[0]["playback_trace"] == rec["playback_trace"]
+    assert eng.last_spoke_at == initial_spoke
+    assert list(eng._recent_spoken) == []
+
+
+def test_silence_blank_still_rate_limits_silence_timer():
+    c = Clock(1000.0)
+    sp, lg = FakeSpeaker(), FakeLogger()
+    eng = orch.ReactionEngine(system="s", model_fn=lambda t: "<unused31>", frames_fn=lambda s: {},
+                              player=sp, row_logger=lg, silence_s=20.0, clock=c)
+    c.advance(25.0)
+    rec = eng.tick()
+    assert rec is not None and rec["flush_reason"] == "silence"
+    assert eng.last_spoke_at == pytest.approx(1025.0)
+    c.advance(5.0)
+    assert eng.tick() is None
+
+
+def test_silence_act_only_fires_warudo_and_rate_limits_without_recent_spoken():
+    c = Clock(1000.0)
+    sp, lg = FakeSpeaker(), FakeLogger()
+    eng = orch.ReactionEngine(system="s", model_fn=lambda t: "<unused21><unused31>", frames_fn=lambda s: {},
+                              player=sp, row_logger=lg, silence_s=20.0, clock=c)
+    c.advance(25.0)
+    rec = eng.tick()
+    assert rec is not None and rec["flush_reason"] == "silence"
+    assert sp.calls == [(0.0, "act", None, "nod")]
+    assert eng.last_spoke_at == pytest.approx(1025.0)
+    assert list(eng._recent_spoken) == []
+    c.advance(5.0)
+    assert eng.tick() is None
+
+
+def test_blank_history_and_echo_filter_on_subsequent_turn():
+    c = Clock(1000.0)
+    outputs = iter(["<unused31>", "yeah nice play"])
+    seen_prompts = []
+
+    def model_fn(turns):
+        seen_prompts.append(prompt_format.render(turns))
+        return next(outputs)
+
+    eng = orch.ReactionEngine(system="s", model_fn=model_fn, frames_fn=lambda s: {},
+                              player=FakeSpeaker(), row_logger=FakeLogger(), clock=c)
+    eng.on_speech("hello")
+    c.advance(1.5)
+    eng.tick()
+    assert eng.history[-1]["assistant"] == "<unused31>"
+    assert list(eng._recent_spoken) == []
+    assert eng.on_speech("unused31") is True
+    assert eng.on_speech("watch this") is True
+
+    c.advance(1.5)
+    eng.tick()
+    assert eng.history[0]["assistant"] == "<unused31>"
+    assert "<unused31>" not in seen_prompts[1]
+    assert "unused31" in seen_prompts[1]
+    assert list(eng._recent_spoken) == ["yeah nice play"]
+    assert eng.on_speech("yeah nice play") is False

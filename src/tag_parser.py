@@ -63,10 +63,19 @@ def step_from_dict(d: dict) -> Step:
 class Plan:
     steps: list = field(default_factory=list)
     flags: list[str] = field(default_factory=list)
+    is_blank: bool = False
+
+    @property
+    def has_audio(self) -> bool:
+        return any(isinstance(s, (Speak, Vocal)) for s in self.steps)
+
+    @property
+    def has_action(self) -> bool:
+        return any(isinstance(s, Act) for s in self.steps)
 
     @property
     def is_noop(self) -> bool:
-        return not any(isinstance(s, (Speak, Vocal)) for s in self.steps)
+        return not (self.has_audio or self.has_action)
 
     @property
     def text(self) -> str:
@@ -79,11 +88,18 @@ class Plan:
         return sum(isinstance(s, Act) for s in self.steps)
 
     def to_dict(self) -> dict:
-        return {"steps": [s.to_dict() for s in self.steps], "flags": list(self.flags)}
+        d = {"steps": [s.to_dict() for s in self.steps], "flags": list(self.flags)}
+        if self.is_blank:
+            d["is_blank"] = True
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "Plan":
-        return cls([step_from_dict(s) for s in d.get("steps", [])], list(d.get("flags", [])))
+        return cls(
+            [step_from_dict(s) for s in d.get("steps", [])],
+            list(d.get("flags", [])),
+            is_blank=bool(d.get("is_blank", False)),
+        )
 
 
 # ─── Leak stripping (Gemma special tokens, not tag grammar) ─
@@ -127,7 +143,7 @@ def _clean(text: str) -> str:
 
 
 def _tokenize(text: str, flags: list[str]) -> list[tuple]:
-    """("text", s) | ("act", kind, value) | ("vocal", tag); unknown/legacy/malformed tokens vanish (flagged)."""
+    """("text", s) | ("act", kind, value) | ("vocal", tag) | ("blank",); unknown/legacy/malformed tokens vanish (flagged)."""
     events, pos = [], 0
     for m in _TOKEN_RE.finditer(text):
         events.append(("text", text[pos:m.start()]))
@@ -141,6 +157,8 @@ def _tokenize(text: str, flags: list[str]) -> list[tuple]:
             kind, value = resolved
             if kind == "vocal":
                 events.append(("vocal", value))
+            elif kind == "control" and value == "blank":
+                events.append(("blank",))
             else:
                 events.append(("act", kind, value))
             continue
@@ -162,6 +180,7 @@ def _parse(raw: str) -> Plan:
     group_open = False      # steps[-1] is an Act and only whitespace has followed it
     dropped_open = False    # inside a group dropped by the cap
     n_groups = capped = 0
+    is_blank = False
 
     def attach_to_last_speak(punct: str):
         for i in range(len(steps) - 1, -1, -1):
@@ -190,6 +209,11 @@ def _parse(raw: str) -> Plan:
     for ev in events:
         if ev[0] == "text":
             buf += ev[1]
+            continue
+        if ev[0] == "blank":
+            flush()
+            is_blank = True
+            group_open = dropped_open = False
             continue
         if ev[0] == "vocal":
             flush()
@@ -220,10 +244,12 @@ def _parse(raw: str) -> Plan:
     if capped:
         flags.append(f"act_cap:{capped}")
     steps = [s for s in steps if not isinstance(s, Speak) or _WORD_RE.search(s.text)]
+    if is_blank:
+        return Plan(steps, flags, is_blank=True)
     if not any(isinstance(s, (Speak, Vocal)) for s in steps):
         flags.append("empty")
-        return Plan([], flags)
-    return Plan(steps, flags)
+        return Plan([], flags, is_blank=False)
+    return Plan(steps, flags, is_blank=False)
 
 
 def parse(raw) -> Plan:

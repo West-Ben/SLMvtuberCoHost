@@ -55,6 +55,7 @@ from config import (
     MIN_SPEECH_SAMPLES, STT_MUTE_LOCK, ORCHESTRATOR_URL,
     STT_SERVER_PORT, AUDIO_CONTEXT_SECONDS, SPEAKER_DEVICE_NAME,
     STT_BUFFER_SILENCE_S,
+    STT_BACKEND, STT_WHISPER_MODEL, STT_WHISPER_DEVICE,
     HF_URL, HF_TOKEN, HF_MODEL, LLM_URL,
 )
 
@@ -62,6 +63,9 @@ STT_URL = LLM_URL   # local llama.cpp (the panel's llama service) — was hardco
 STT_MODEL = "gemma-4-e4b"
 
 _offload_stt_url: str | None = None
+_whisper_model = None
+_whisper_lock = threading.Lock()
+_whisper_infer_lock = threading.Lock()
 
 
 # ─── RNNoise denoising ───────────────────────────────────
@@ -309,20 +313,72 @@ def find_mic_candidates(keyword: str, preferred_rate: int = DEVICE_RATE) -> list
 
 # ─── STT ─────────────────────────────────────────────────
 
-def transcribe(audio_b64: str) -> str | None:
-    """Send base64 WAV to STT; return transcription or None."""
-    if _offload_stt_url:
+def _whisper_compute_type(device: str) -> str:
+    dev = (device or "").strip().lower()
+    if dev == "cpu":
+        return "int8"
+    if dev == "cuda":
+        return "float16"
+    return "default"
+
+
+def _get_whisper_model():
+    global _whisper_model
+    if _whisper_model is not None:
+        return _whisper_model
+    with _whisper_lock:
+        if _whisper_model is not None:
+            return _whisper_model
         try:
-            r = requests.post(_offload_stt_url, json={"audio_b64": audio_b64, "format": "wav"}, timeout=100)
-            if r.status_code != 200:
-                print(f"   🔴 Offload STT error: {r.status_code}")
-                return None
-            text = r.json().get("text", "").strip()
-            return text if len(text) >= 2 else None
+            from faster_whisper import WhisperModel
+            _whisper_model = WhisperModel(
+                STT_WHISPER_MODEL,
+                device=STT_WHISPER_DEVICE,
+                compute_type=_whisper_compute_type(STT_WHISPER_DEVICE),
+            )
+            return _whisper_model
         except Exception as e:
-            print(f"   🔴 Offload STT error: {e}")
+            print(f"   🔴 faster-whisper load error ({STT_WHISPER_MODEL}, device={STT_WHISPER_DEVICE}): {e}")
             return None
 
+
+def transcribe_whisper(audio: np.ndarray) -> str | None:
+    """Transcribe a float32 16 kHz mono numpy array with faster-whisper."""
+    if audio is None:
+        return None
+    try:
+        audio_np = np.asarray(audio, dtype=np.float32)
+        if audio_np.size == 0:
+            return None
+        if audio_np.ndim > 1:
+            audio_np = audio_np.mean(axis=1)
+        audio_1d = audio_np.reshape(-1)
+        if audio_1d.size == 0:
+            return None
+        model = _get_whisper_model()
+        if model is None:
+            return None
+        with _whisper_infer_lock:
+            segments, _info = model.transcribe(
+                audio_1d,
+                language="en",
+                vad_filter=False,
+                beam_size=1,
+                condition_on_previous_text=False,
+            )
+            text = " ".join(
+                (getattr(s, "text", "") or "").strip()
+                for s in segments
+                if (getattr(s, "text", "") or "").strip()
+            ).strip()
+        return text if len(text) >= 2 else None
+    except Exception as e:
+        print(f"   🔴 faster-whisper STT error: {e}")
+        return None
+
+
+def transcribe_llamacpp(audio_b64: str) -> str | None:
+    """Send base64 WAV to local llama.cpp STT; return transcription or None."""
     try:
         r = requests.post(STT_URL, json={
             "model": STT_MODEL,
@@ -350,6 +406,56 @@ def transcribe(audio_b64: str) -> str | None:
     except Exception as e:
         print(f"   🔴 STT error: {e}")
         return None
+
+
+def transcribe(audio_b64: str) -> str | None:
+    """Send base64 WAV to STT; return transcription or None."""
+    if _offload_stt_url:
+        try:
+            r = requests.post(_offload_stt_url, json={"audio_b64": audio_b64, "format": "wav"}, timeout=100)
+            if r.status_code != 200:
+                print(f"   🔴 Offload STT error: {r.status_code}")
+                return None
+            text = r.json().get("text", "").strip()
+            return text if len(text) >= 2 else None
+        except Exception as e:
+            print(f"   🔴 Offload STT error: {e}")
+            return None
+
+    if STT_BACKEND == "faster_whisper":
+        try:
+            raw_bytes = base64.b64decode(audio_b64)
+            audio_np, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+            if audio_np.size == 0:
+                return None
+            if audio_np.ndim > 1:
+                audio_np = audio_np.mean(axis=1)
+            if sr != SAMPLE_RATE and len(audio_np) > 0:
+                n_out = int(round(len(audio_np) * SAMPLE_RATE / sr))
+                if n_out <= 0:
+                    return None
+                audio_np = np.interp(
+                    np.linspace(0, len(audio_np), n_out, endpoint=False),
+                    np.arange(len(audio_np)),
+                    audio_np,
+                ).astype(np.float32)
+            return transcribe_whisper(audio_np)
+        except Exception as e:
+            print(f"   🔴 faster-whisper decode error: {e}")
+            return None
+
+    return transcribe_llamacpp(audio_b64)
+
+
+def transcribe_audio(audio: np.ndarray) -> str | None:
+    """Transcribe a float32 16 kHz mono numpy array via the active non-direct backend."""
+    if not _offload_stt_url and STT_BACKEND == "faster_whisper":
+        return transcribe_whisper(audio)
+    buf = io.BytesIO()
+    sf.write(buf, audio, SAMPLE_RATE, format="wav")
+    buf.seek(0)
+    audio_b64 = base64.b64encode(buf.read()).decode()
+    return transcribe(audio_b64)
 
 
 def transcribe_hf(audio_b64: str) -> str | None:
@@ -583,6 +689,10 @@ def main():
 
     threading.Thread(target=_flush_stt_buffer, name="stt-flush", daemon=True).start()
 
+    if not direct_mode and not _offload_stt_url and STT_BACKEND == "faster_whisper":
+        print(f"Loading faster-whisper ({STT_WHISPER_MODEL}, device={STT_WHISPER_DEVICE})...")
+        _get_whisper_model()
+
     print(f"\n{'='*55}")
     flags = "".join([
         "  [--direct]"  if direct_mode       else "",
@@ -596,6 +706,10 @@ def main():
         print(f"  Relay: {ORCHESTRATOR_URL}{relay_ep}")
     elif _offload_stt_url:
         print(f"  STT:   Offload → {_offload_stt_url}")
+        relay_ep = "/chat-input (respond mode)" if respond_mode else "/transcription"
+        print(f"  Relay: {ORCHESTRATOR_URL}{relay_ep}")
+    elif STT_BACKEND == "faster_whisper":
+        print(f"  STT:   faster-whisper ({STT_WHISPER_MODEL}, device={STT_WHISPER_DEVICE})")
         relay_ep = "/chat-input (respond mode)" if respond_mode else "/transcription"
         print(f"  Relay: {ORCHESTRATOR_URL}{relay_ep}")
     else:
@@ -626,11 +740,14 @@ def main():
 
     def _encode_and_send(audio: np.ndarray, label: str = "Ben"):
         global _stt_last_segment_ts
-        buf = io.BytesIO()
-        sf.write(buf, audio, SAMPLE_RATE, format="wav")
-        buf.seek(0)
-        audio_b64 = base64.b64encode(buf.read()).decode()
-        text = transcribe_hf(audio_b64) if direct_mode else transcribe(audio_b64)
+        if direct_mode:
+            buf = io.BytesIO()
+            sf.write(buf, audio, SAMPLE_RATE, format="wav")
+            buf.seek(0)
+            audio_b64 = base64.b64encode(buf.read()).decode()
+            text = transcribe_hf(audio_b64)
+        else:
+            text = transcribe_audio(audio)
         if text:
             if respond_mode:
                 print(f"\r\033[K[🎤 {label}]: {text}  → /chat-input")
