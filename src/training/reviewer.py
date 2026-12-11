@@ -45,11 +45,12 @@ import prompt_format                         # noqa: E402
 import tags                                  # noqa: E402
 import tag_parser                            # noqa: E402
 import frame_window                          # noqa: E402
-from config import CURATED_DIR, DPO_DIR, PERSONA_DIR, ROWS_DIR   # noqa: E402
+from config import CURATED_DIR, DPO_DIR, PERSONA_DIR, ROWS_DIR, VMEM_DEDUPE   # noqa: E402
 from training import training_logger as tl   # noqa: E402
 from training import row_prompt              # noqa: E402
 
 REVIEW_MODEL   = "claude-opus-5-5"
+STAGE_B_ABORT_AFTER = 3     # identical consecutive Stage B errors → abort the run (exit 1)
 REVIEW_EFFORT  = "medium"
 NIGHTLY_CAP    = 150
 EDIT_MIN_SIMILARITY = 0.75
@@ -73,6 +74,8 @@ ASSISTANT_PATTERNS = [re.compile(p, re.IGNORECASE) for p in (
 PARSE_REJECT_FLAGS = {"empty", "parser_error", "leak"}
 GRAMMAR_CODES = {"too_many_beats", "tag_mid_phrase", "chunk_too_short"}
 EXCLUDE_FLAGS = tl.EXCLUDE_FLAGS
+REVIEW_FLAGS = ("unsafe", "toxic_chat", "factual_error", "off_stance", "self_reference")
+REJECT_FLAGS = {"off_stance", "self_reference"}   # persona errors: never train, but not excluded like unsafe
 SCORE_KEYS = ("persona", "humor", "opinion_strength", "groundedness", "tag_quality", "non_assistant")
 
 REVIEW_SCHEMA = {
@@ -84,7 +87,7 @@ REVIEW_SCHEMA = {
             "required": list(SCORE_KEYS),
             "additionalProperties": False,
         },
-        "flags": {"type": "array", "items": {"type": "string", "enum": ["unsafe", "toxic_chat", "factual_error", "off_stance"]}},
+        "flags": {"type": "array", "items": {"type": "string", "enum": list(REVIEW_FLAGS)}},
         "verdict": {"type": "string", "enum": ["accept", "minor_edit", "reject"]},
         "edited_output": {"anyOf": [{"type": "string"}, {"type": "null"}]},
         "edit_reason": {"anyOf": [{"type": "string"}, {"type": "null"}]},
@@ -119,8 +122,8 @@ def jaccard(a: set, b: set) -> float:
 
 
 def token_similarity(a: str, b: str) -> float:
-    """Normalized token similarity of two raw outputs (tags count as tokens)."""
-    tok = lambda s: re.findall(r"\{[^{}]*\}|\[[^\[\]]*\]|[a-z0-9']+", s.lower())
+    """Normalized token similarity of two raw outputs (single-token slots count as tokens)."""
+    tok = lambda s: re.findall(r"<unused\d+>|\[[^\[\]]*\]|[a-z0-9']+", s.lower())
     return difflib.SequenceMatcher(None, tok(a), tok(b)).ratio()
 
 
@@ -229,7 +232,7 @@ def status_for(review: dict) -> str:
     flags = set(review.get("flags") or [])
     if flags & EXCLUDE_FLAGS:
         return "excluded"
-    if "off_stance" in flags:
+    if flags & REJECT_FLAGS:
         return "rejected"
     if review.get("verdict") in ("accept", "minor_edit"):
         return "accepted"
@@ -303,19 +306,28 @@ def review_cli(row: dict, system: str, batch_note: str = "") -> dict:
          "--allowedTools", "Read", "--add-dir", str(ROOT)],
         input=prompt, capture_output=True, text=True, encoding="utf-8", timeout=600, shell=sys.platform == "win32",
     )
-    if out.returncode != 0:
-        raise RuntimeError(f"claude -p failed: {out.stderr[:300]}")
-    result = json.loads(out.stdout).get("result", "")
-    m = re.search(r"\{.*\}", result, re.DOTALL)
-    if not m:
+    # --output-format json reports API errors on stdout ({"is_error": true, "result": ...}), not stderr.
+    try:
+        payload = json.loads(out.stdout)
+    except ValueError:
+        payload = {}
+    payload = payload if isinstance(payload, dict) else {}
+    result = payload.get("result", "")
+    if out.returncode != 0 or payload.get("is_error"):
+        raise RuntimeError(f"claude -p failed: {(result or out.stderr or out.stdout).strip()[:300]}")
+    # Decode the first complete object only — a greedy {.*} also swallows any trailing
+    # text containing "}" and fails with "Extra data".
+    start = result.find("{")
+    if start < 0:
         raise ValueError(f"no JSON in claude -p result: {result[:200]}")
-    return json.loads(m.group(0))
+    obj, _ = json.JSONDecoder().raw_decode(result, start)
+    return obj
 
 
 def _validate_review(review: dict) -> dict:
     review.setdefault("flags", [])
     review.setdefault("scores", {})
-    review["flags"] = [f for f in review["flags"] if f in ("unsafe", "toxic_chat", "factual_error", "off_stance")]
+    review["flags"] = [f for f in review["flags"] if f in REVIEW_FLAGS]
     if review.get("verdict") not in ("accept", "minor_edit", "reject", "needs_human"):
         review["verdict"] = "reject"
     return review
@@ -335,12 +347,32 @@ def _mid_frame_sig(row: dict):
 
 
 def near_duplicate(a: dict, b: dict, a_sig, b_sig, scene_thresh: float = 6.0) -> bool:
-    """Same-looking scene AND similar output."""
+    """Same-looking scene AND similar output. Sigs are 32×32 arrays, or vision-memory cluster ids (int)."""
     if jaccard(_trigrams(a["final_output"]), _trigrams(b["final_output"])) < 0.5:
         return False
     if a_sig is None or b_sig is None:
         return True
+    if isinstance(a_sig, int) and isinstance(b_sig, int):
+        return a_sig == b_sig
     return float(abs(a_sig - b_sig).mean()) < scene_thresh
+
+
+def _vmem_scene_keys(rows: list[dict]) -> dict[str, int] | None:
+    """
+    VMEM_DEDUPE: cluster the rows' middle frames by image embedding (cosine ≥
+    0.95). Off by default; any failure falls back to the signature check.
+    """
+    if not VMEM_DEDUPE:
+        return None
+    try:
+        import vision_memory
+        with_frames = [r for r in rows if r.get("frame_paths")]
+        labels = vision_memory.near_dupe_clusters(
+            [vision_memory.mid_frame(r["frame_paths"]) for r in with_frames], sim=0.95, root=ROOT)
+        return {r["id"]: int(lab) for r, lab in zip(with_frames, labels)}
+    except Exception as e:
+        print(f"[reviewer] VMEM_DEDUPE unavailable ({e}) — using frame signatures")
+        return None
 
 
 def mean_score(row: dict) -> float:
@@ -354,12 +386,13 @@ def stratified_select(rows: list[dict], cap: int = NIGHTLY_CAP) -> list[dict]:
     for r in sorted(rows, key=lambda r: (r.get("human") != "good", -mean_score(r))):
         buckets[r["input_kind"]].append(r)
     chosen, sigs = [], []
+    scene_keys = _vmem_scene_keys(rows)
     while len(chosen) < cap and any(buckets.values()):
         for kind in sorted(buckets):
             if not buckets[kind] or len(chosen) >= cap:
                 continue
             cand = buckets[kind].pop(0)
-            sig = _mid_frame_sig(cand)
+            sig = scene_keys.get(cand["id"]) if scene_keys is not None else _mid_frame_sig(cand)
             if any(near_duplicate(cand, c, sig, s) for c, s in zip(chosen, sigs)):
                 continue
             chosen.append(cand)
@@ -458,6 +491,7 @@ def run(dates: list[str], backend: str = "api", limit: int | None = None, stage_
 
     counts: dict[str, int] = defaultdict(int)
     reviewed_now = 0
+    same_err, last_err = 0, None
     for r in night_rows:
         if r.get("human"):
             counts[f"human_{r['human']}"] += 1          # human marks bypass Stage B
@@ -486,7 +520,16 @@ def run(dates: list[str], backend: str = "api", limit: int | None = None, stage_
         except Exception as e:
             counts["stage_b_error"] += 1
             print(f"  [B] {r['id']} error: {e}")
+            # The same error several times in a row is a setup problem (CLI version, auth, model id),
+            # not a bad row — stop instead of burning through the whole night.
+            same_err = same_err + 1 if str(e) == last_err else 1
+            last_err = str(e)
+            if same_err >= STAGE_B_ABORT_AFTER:
+                counts["stage_b_aborted"] = 1
+                print(f"  [B] aborting: {same_err} identical Stage B errors in a row")
+                break
             continue
+        same_err, last_err = 0, None
         reviewed_now += 1
         if soft and review.get("verdict") == "accept":
             review = {**review, "verdict": "reject", "downgraded_from": "accept", "downgrade_reason": reason}
@@ -529,4 +572,5 @@ if __name__ == "__main__":
     a = ap.parse_args()
     today = datetime.now()
     dates = a.date or [(today - timedelta(days=1)).strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d")]
-    run(dates, a.backend, a.limit, a.stage_a_only, a.force, a.dry_run)
+    report = run(dates, a.backend, a.limit, a.stage_a_only, a.force, a.dry_run)
+    sys.exit(1 if report.get("stage_b_aborted") else 0)

@@ -1,16 +1,15 @@
 """
-tags.py — the ONLY definition of Rachel's inline tag grammar.
+tags.py — the ONLY definition of Rachel's inline single-token action & vocal grammar.
 
 Imported by the runtime parser (tag_parser.py), the training logger, the
 reviewer, the dataset builder, eval_gate and prompt_format (which renders the
 grammar into the system prompt). No other module may define tag sets — if you
 need a tag list, import it from here.
 
-Grammar
-  {expr:X}   facial expression; holds from that point until the next {expr:}
-  {anim:X}   one-shot body animation; fires at the start of the following text
-  [vocal]    Chatterbox vocal tag; stays inline in the spoken text and is passed
-             through to TTS untouched
+Grammar (31 atomic Gemma 4 slots, vocab_size unchanged):
+  <unused0>..<unused9>   facial expression; holds from that point until the next expression
+  <unused10>..<unused21> one-shot body animation; fires simultaneously with the next audio clip
+  <unused22>..<unused30> Chatterbox Turbo vocal tag; expanded to [vocal] for TTS
 
 Pure module: no I/O beyond reading two optional env vars at import.
 """
@@ -19,28 +18,46 @@ import hashlib
 import os
 import re
 
-# ─── Tag vocabularies ─────────────────────────────────────
+# ─── Ordered 31-slot single-token tables (matches rachel-V8 action_map.json) ──
 
-EXPRESSIONS = frozenset({
-    "joy", "happy", "anger", "angry", "relaxed",
-    "surprised", "surprise", "concern", "sad", "sadness",
-})
+EXPRESSION_ORDER: tuple[str, ...] = (
+    "concern", "sad", "sadness", "joy", "happy",
+    "anger", "angry", "relaxed", "surprised", "surprise",
+)
 
-ANIMATIONS = frozenset({
-    "laugh", "bounce", "think", "done", "agree",
-    "greetings", "wave", "head_tilt", "tilt", "shrug",
-})
+ANIMATION_ORDER: tuple[str, ...] = (
+    "laugh", "bounce", "think", "done", "agree", "greetings",
+    "wave", "head_tilt", "tilt", "shrug", "lookAtScreen", "nod",
+)
 
-VOCAL_TAGS = frozenset({
-    "sigh", "groan", "chuckle", "gasp", "laugh",
-    "sniff", "cough", "shush", "clear throat",
-})
+# Chatterbox Turbo vocal tags (server.py VOCAL_TAG_TO_EXPRESSION uses "shush").
+VOCAL_ORDER: tuple[str, ...] = (
+    "laugh", "chuckle", "cough", "sigh", "gasp",
+    "groan", "sniff", "clear throat", "shush",
+)
+
+EXPRESSIONS = frozenset(EXPRESSION_ORDER)
+ANIMATIONS = frozenset(ANIMATION_ORDER)
+VOCAL_TAGS = frozenset(VOCAL_ORDER)
+
+# Slot token ("<unused0>".."<unused30>") -> (kind, canonical_name)
+#   kind in {"expr", "anim", "vocal"}
+SLOT_MAP: dict[str, tuple[str, str]] = {
+    **{f"<unused{i}>": ("expr", name) for i, name in enumerate(EXPRESSION_ORDER)},
+    **{f"<unused{i + len(EXPRESSION_ORDER)}>": ("anim", name) for i, name in enumerate(ANIMATION_ORDER)},
+    **{
+        f"<unused{i + len(EXPRESSION_ORDER) + len(ANIMATION_ORDER)}>": ("vocal", name)
+        for i, name in enumerate(VOCAL_ORDER)
+    },
+}
+
+# Reverse lookup: (kind, canonical_name) -> "<unusedN>"
+ACTION_TO_SLOT: dict[tuple[str, str], str] = {v: k for k, v in SLOT_MAP.items()}
 
 # Expression used when nothing else is set (and the target of "neutral").
 DEFAULT_EXPRESSION = os.getenv("RACHEL_DEFAULT_EXPRESSION", "relaxed")
 
-# Off-grammar names the model is known to emit → canonical name. Resolution
-# only accepts an alias if its target is valid for the tag kind it appears in.
+# Kept for downstream consumers/tests that query canonical alias resolution.
 TAG_ALIASES: dict[str, str] = {
     "neutral":    os.getenv("RACHEL_NEUTRAL_ALIAS", DEFAULT_EXPRESSION),
     "excited":    "joy",
@@ -49,7 +66,6 @@ TAG_ALIASES: dict[str, str] = {
     "shocked":    "surprised",
     "worried":    "concern",
     "thinking":   "think",
-    "nod":        "agree",
     "hello":      "greetings",
     "hi":         "wave",
 }
@@ -65,8 +81,8 @@ MAX_BEATS_PER_REPLY = 2     # reviewer: more than this reads as twitchy
 CLAUSE_END = ",.!?;:…—–-"
 
 PLACEMENT_RULE = (
-    "An action beat is an {anim:X}/{expr:Y} group (adjacent tags, whitespace only "
-    "between), optionally followed directly by [vocal] tags that sound with it. "
+    "An action beat is an adjacent expression/animation single-token slot (<unused0>..<unused21>), "
+    "optionally followed directly by a vocal slot (<unused22>..<unused30>) or spoken phrase that plays with it. "
     "Groups sit at clause boundaries only — the start, the end, or right after a "
     "comma/period/etc. — never mid-phrase. Speech between beats should be complete "
     f"phrases of ~{MIN_CHUNK_WORDS}+ words. At most {MAX_ACT_GROUPS} groups per reply "
@@ -77,13 +93,20 @@ PLACEMENT_RULE = (
 
 # ─── Patterns ─────────────────────────────────────────────
 
-# Well-formed brace tag. Name is permissive so unknown names are captured and
-# can be reported; validity is decided by resolve().
-BRACE_TAG_RE = re.compile(r"\{\s*(expr|anim)\s*:\s*([A-Za-z0-9_ \-]+?)\s*\}", re.IGNORECASE)
+# Matches any <unusedN> token; validity is checked against SLOT_MAP.
+UNUSED_SLOT_RE = re.compile(r"<unused(\d+)>")
 
-# Any {...} span at all — anything this matches that BRACE_TAG_RE does not is malformed.
-ANY_BRACE_RE = re.compile(r"\{[^{}]*\}")
+# Matches only the 22 body-action slots (<unused0>..<unused21>).
+BODY_SLOT_RE = re.compile(
+    "|".join(re.escape(tok) for tok, (kind, _) in sorted(SLOT_MAP.items(), key=lambda kv: -len(kv[0])) if kind != "vocal")
+)
 
+# Matches only the 9 vocal slots (<unused22>..<unused30>).
+VOCAL_SLOT_RE = re.compile(
+    "|".join(re.escape(tok) for tok, (kind, _) in sorted(SLOT_MAP.items(), key=lambda kv: -len(kv[0])) if kind == "vocal")
+)
+
+# Matches expanded [vocal] text (e.g. in Plan.text / TTS clips).
 VOCAL_TAG_RE = re.compile(
     r"\[(" + "|".join(re.escape(v) for v in sorted(VOCAL_TAGS, key=len, reverse=True)) + r")\]",
     re.IGNORECASE,
@@ -101,17 +124,34 @@ def resolve(kind: str, name: str) -> str | None:
     valid = _KIND_SETS.get(kind.lower())
     if valid is None:
         return None
-    n = norm_name(name)
+    raw = name.strip()
+    if raw in valid:
+        return raw
+    n = norm_name(raw)
     if n in valid:
         return n
+    for v in valid:
+        if v.lower() == n:
+            return v
     alias = TAG_ALIASES.get(n)
     if alias in valid:
         return alias
     return None
 
 
+def resolve_slot(token: str) -> tuple[str, str] | None:
+    """Resolve '<unusedN>' -> (kind, canonical_name), or None if out of range."""
+    return SLOT_MAP.get(token)
+
+
+def slot_for(kind: str, name: str) -> str:
+    """Return '<unusedN>' for (kind, name); raises KeyError if unknown."""
+    return ACTION_TO_SLOT[(kind, name)]
+
+
 def norm_vocal(name: str) -> str:
-    return re.sub(r"\s+", " ", name.strip().lower())
+    n = re.sub(r"\s+", " ", name.strip().lower())
+    return "shush" if n == "sush" else n
 
 
 def is_vocal(name: str) -> bool:
@@ -119,42 +159,66 @@ def is_vocal(name: str) -> bool:
 
 
 def find_tags(text: str) -> list[tuple[int, int, str, str]]:
-    """[(start, end, kind, raw_name)] for every well-formed brace tag, in order."""
-    return [(m.start(), m.end(), m.group(1).lower(), m.group(2)) for m in BRACE_TAG_RE.finditer(text)]
+    """[(start, end, kind, name)] for every body-action slot (<unused0>..<unused21>), in order."""
+    out = []
+    for m in UNUSED_SLOT_RE.finditer(text):
+        hit = SLOT_MAP.get(m.group(0))
+        if hit and hit[0] in ("expr", "anim"):
+            out.append((m.start(), m.end(), hit[0], hit[1]))
+    return out
+
+
+def annotate(text: str) -> str:
+    """Replace <unusedN> tokens with human-readable [expression_X] / [animation_X] / [vocal] labels."""
+    def _sub(m):
+        hit = SLOT_MAP.get(m.group(0))
+        if hit is None:
+            return m.group(0)
+        kind, name = hit
+        if kind == "expr":
+            return f"[expression_{name}]"
+        if kind == "anim":
+            return f"[animation_{name}]"
+        return f"[{name}]"
+    return UNUSED_SLOT_RE.sub(_sub, text)
 
 
 def is_leading_only(text: str) -> bool:
-    """True if the reply has ≥1 brace tag and every one precedes the first spoken word."""
-    tags = find_tags(text)
-    if not tags:
+    """True if the reply has ≥1 body-action slot and every one precedes the first spoken word or vocal."""
+    found = find_tags(text)
+    if not found:
         return False
-    first_word = re.search(r"[A-Za-z0-9]", BRACE_TAG_RE.sub(lambda m: " " * len(m.group(0)), text))
-    if first_word is None:
+    # Replace body-action slots with spaces; vocal slots count as spoken content.
+    masked = BODY_SLOT_RE.sub(lambda m: " " * len(m.group(0)), text)
+    first_vocal = VOCAL_SLOT_RE.search(masked)
+    masked_no_vocals = VOCAL_SLOT_RE.sub(lambda m: " " * len(m.group(0)), masked)
+    first_word = re.search(r"[A-Za-z0-9]", masked_no_vocals)
+    starts = [m.start() for m in (first_word, first_vocal) if m is not None]
+    if not starts:
         return True
-    return all(start < first_word.start() for start, _, _, _ in tags)
+    first_content = min(starts)
+    return all(start < first_content for start, _, _, _ in found)
 
 
 def grammar_summary() -> str:
-    """One-paragraph grammar description rendered into the runtime system prompt."""
+    """Short single-token slot summary rendered into the runtime system prompt."""
     return (
-        "{expr:X} sets your face, X in " + ", ".join(sorted(EXPRESSIONS)) + ". "
-        "{anim:X} plays a one-shot gesture, X in " + ", ".join(sorted(ANIMATIONS)) + ". "
-        "Vocal sounds: " + " ".join(f"[{v}]" for v in sorted(VOCAL_TAGS)) + ". "
-        "A beat is {anim}/{expr} side by side, then optionally a [vocal] right after it; "
-        "put beats only at the start, the end, or after a comma or period, never mid-phrase, "
-        "and keep the speech between beats to full phrases."
+        "Use single-token expression/animation slots inline when they fit (at most 1 each; "
+        "expressions: " + ", ".join(EXPRESSION_ORDER) + "; "
+        "animations: " + ", ".join(ANIMATION_ORDER) + ") "
+        "and vocal sound slots sparingly (" + ", ".join(VOCAL_ORDER) + ")."
     )
 
 
 def grammar_hash() -> str:
-    """Stable short hash of the full grammar; logged in rows and checked by preflight."""
+    """Stable short hash of the full 31-slot grammar; logged in rows and checked by preflight."""
     blob = "|".join([
-        ",".join(sorted(EXPRESSIONS)),
-        ",".join(sorted(ANIMATIONS)),
-        ",".join(sorted(VOCAL_TAGS)),
+        ",".join(EXPRESSION_ORDER),
+        ",".join(ANIMATION_ORDER),
+        ",".join(VOCAL_ORDER),
         ",".join(f"{k}>{v}" for k, v in sorted(TAG_ALIASES.items())),
         DEFAULT_EXPRESSION,
         str(MAX_ACT_GROUPS),
-        "beats-v2",   # grammar semantics: action beats bind following vocals
+        "single-token-slots-v3",
     ])
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]

@@ -29,7 +29,9 @@ Inbound HTTP:
 
 Outbound:
   GET /context      → assembled JSON snapshot for orchestrator.py
-  GET /window       → {"window_id", "frames": [{"id", "path", "t"}], "seconds", "now"}
+  GET /window       → {"window_id", "frames": [{"id", "path", "t"}], "crops": [...], "seconds", "now"}
+                      crops (VMEM_INGEST): vision-memory region crops + tiles cut
+                      from the full-res frames → imagelog/DATE/w-<id>/crops/
   GET /description  → {"description": str, "timestamp": float, "age": float}  (legacy perceiver)
 """
 
@@ -75,8 +77,11 @@ from config import (
     PERCEIVER_ENABLED,
     WINDOW_S, WINDOW_FRAMES_MIN, WINDOW_FRAMES_MAX, WINDOW_FRAME_WIDTH,
     IMAGELOG_DIR,
+    VMEM_INGEST, VMEM_TILE_GRID, VMEM_TILE_OVERLAP, VMEM_CROP_FRAMES, AVATAR_OBS_SOURCE,
 )
+import audio_devices
 import frame_window
+import vision_memory
 
 logging.basicConfig(level=logging.DEBUG, format="%(asctime)s [bridge] %(message)s")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [bridge] %(message)s")
@@ -134,6 +139,8 @@ _PERCEIVE_INTERVAL: float   = _args.perceive_interval
 _FRAMES_MIN: int            = _args.frames_min
 _FRAMES_MAX: int            = _args.frames_max
 _LOOPBACK_KW: str           = _args.loopback_device if _args.loopback_device is not None else SPEAKER_DEVICE_NAME
+if _LOOPBACK_KW.strip().lower() in (audio_devices.SPEAKER_DEFAULT, audio_devices.SPEAKER_OFF):
+    _LOOPBACK_KW = ""   # loopback capture follows the Windows default output
 _NO_LOOPBACK: bool          = _args.no_loopback
 
 # Suppress obsws_python's connection chatter
@@ -181,8 +188,9 @@ _spk_clean_ring: deque = deque(
 )
 
 _play_lock   = threading.Lock()   # serialises audio output
-_cable_idx:   int | None = None
-_speaker_idx: int | None = None
+_cable_idx:    int | None = None
+_speaker_idx:  int | None = None
+_speaker_name: str | None = None
 
 # ─── Perceiver shared state ───────────────────────────────
 
@@ -320,35 +328,51 @@ def _resample(audio: np.ndarray, from_sr: int, to_sr: int) -> np.ndarray:
     return resample_poly(audio, int(to_sr) // g, int(from_sr) // g).astype(np.float32)
 
 
-def _find_output_device(keyword: str, label: str) -> int | None:
-    """WASAPI-preferred output device matching keyword."""
-    hostapis = sd.query_hostapis()
-    kw = keyword.lower()
-    wasapi_match = any_match = None
-    for i, dev in enumerate(sd.query_devices()):
-        if dev["max_output_channels"] <= 0:
-            continue
-        if kw not in dev["name"].lower():
-            continue
-        api_name = hostapis[dev["hostapi"]]["name"] if dev.get("hostapi") is not None else ""
-        if "WASAPI" in api_name and wasapi_match is None:
-            wasapi_match = (i, dev, api_name)
-        if any_match is None:
-            any_match = (i, dev, api_name)
-    chosen = wasapi_match or any_match
-    if chosen:
-        i, dev, api_name = chosen
-        log.info(f"  ✅ {label:12s} → [{i}] {dev['name']}  ({api_name})")
-        return i
-    return None
-
-
 def _init_playback_devices():
-    global _cable_idx, _speaker_idx
-    _cable_idx   = _find_output_device(CABLE_DEVICE_NAME,   "VB-Cable") if CABLE_DEVICE_NAME   else None
-    _speaker_idx = _find_output_device(SPEAKER_DEVICE_NAME, "Speaker")  if SPEAKER_DEVICE_NAME else None
-    if _cable_idx is None:
+    global _cable_idx, _speaker_idx, _speaker_name
+    outputs = audio_devices.sd_outputs(sd)
+    cable = audio_devices.pick_output(outputs, CABLE_DEVICE_NAME) if CABLE_DEVICE_NAME else None
+    spk, how = audio_devices.resolve_speaker(SPEAKER_DEVICE_NAME, outputs, audio_devices.sd_default_output_name(sd))
+    new = (cable and cable["index"], spk and spk["index"], spk and spk["name"])
+    if new == (_cable_idx, _speaker_idx, _speaker_name):
+        return
+    _cable_idx, _speaker_idx, _speaker_name = new
+    if cable:
+        log.info(f"  ✅ VB-Cable     → [{cable['index']}] {cable['name']}  ({cable['host_api']})")
+    else:
         log.warning("[playback] VB-Cable not found — Warudo lip sync will not work")
+    if spk:
+        log.info(f"  ✅ Speaker      → [{spk['index']}] {spk['name']}  ({spk['host_api']}, {how})")
+    if how == "not_found":
+        log.warning(f"[playback] SPEAKER_DEVICE_NAME '{SPEAKER_DEVICE_NAME}' not found — using the Windows default output")
+    elif how == "no_default":
+        log.warning("[playback] no speaker output device found — Rachel plays to VB-Cable only")
+    elif how == "off":
+        log.info("[playback] SPEAKER_DEVICE_NAME=none — Rachel plays to VB-Cable only")
+
+
+_DEVICE_RESCAN_S = 5.0
+
+
+def device_watch_loop():
+    """Re-scan output devices between clips so a changed Windows default output (or a
+    newly plugged headset) is followed without restarting the bridge. Re-initialising
+    PortAudio kills open sounddevice streams, so this only runs while _play_lock is free
+    and never when loopback capture itself runs on sounddevice."""
+    if not _USE_WPATCH and not _NO_LOOPBACK:
+        log.info("[playback] device re-scan off (loopback runs on sounddevice) — restart the bridge after changing outputs")
+        return
+    while True:
+        time.sleep(_DEVICE_RESCAN_S)
+        if not _play_lock.acquire(blocking=False):
+            continue
+        try:
+            audio_devices.sd_refresh(sd)
+            _init_playback_devices()
+        except Exception as e:
+            log.warning(f"[playback] device re-scan failed: {e}")
+        finally:
+            _play_lock.release()
 
 
 def _find_loopback_device(keyword: str = "") -> tuple:
@@ -1062,7 +1086,42 @@ def get_window():
     except Exception as e:
         log.warning(f"/window save failed: {e}")
         return jsonify({"error": f"save failed: {e}"}), 500
-    return jsonify({**saved, "chat": chat, "seconds": seconds, "now": now})
+    crops = []
+    if VMEM_INGEST:
+        try:
+            sources = {"avatar": b} if (b := _avatar_source_b64()) else None
+            crops = frame_window.save_crops(selected, saved, IMAGELOG_DIR, vision_memory.load_regions(),
+                                            VMEM_TILE_GRID, VMEM_TILE_OVERLAP, VMEM_CROP_FRAMES, sources)
+        except Exception as e:
+            log.warning(f"/window crops failed: {e}")   # additive field — never fails the window
+    return jsonify({**saved, "crops": crops, "chat": chat, "seconds": seconds, "now": now})
+
+
+_avatar_client = None
+_avatar_client_lock = threading.Lock()   # own lock — never _lock
+
+
+def _avatar_source_b64() -> str | None:
+    """Full-res screenshot of AVATAR_OBS_SOURCE (if set) for the avatar crop; None on any failure."""
+    global _avatar_client
+    if not AVATAR_OBS_SOURCE:
+        return None
+    with _avatar_client_lock:
+        try:
+            if _avatar_client is None:
+                _avatar_client = _make_req_client()
+            if _avatar_client is None:
+                return None
+            # width/height omitted (not null) = the source's full resolution
+            raw = _avatar_client.send("GetSourceScreenshot", {
+                "sourceName": AVATAR_OBS_SOURCE, "imageFormat": "jpg", "imageCompressionQuality": 85,
+            }).image_data
+            return (raw.split(",", 1)[1] if "," in raw else raw) or None
+        except Exception as e:
+            if _is_connection_error(e):
+                _avatar_client = None
+            log.debug(f"avatar source screenshot failed: {e}")
+            return None
 
 
 @app.get("/description")
@@ -1131,13 +1190,6 @@ def play_tts():
                 frame = np.pad(frame, (0, _AEC_CHUNK - len(frame)))
             _aec_ref_deque.append(frame.astype(np.float32))
 
-    devices = []
-    if _cable_idx   is not None: devices.append((_cable_idx,   "VB-Cable"))
-    if _speaker_idx is not None: devices.append((_speaker_idx, "Speaker"))
-    if not devices:
-        log.warning("[playback] /play: no output devices configured")
-        return jsonify({"status": "ok", "warn": "no output devices"}), 200
-
     def _play_dev(dev_idx: int, label: str):
         try:
             dev_sr = int(sd.query_devices(dev_idx)["default_samplerate"])
@@ -1159,6 +1211,15 @@ def play_tts():
             log.error(f"   [playback] error [{label}]: {e}")
 
     with _play_lock:
+        # Read the device indices under the lock: device_watch_loop re-scans while it holds it.
+        devices = []
+        if _cable_idx is not None:
+            devices.append((_cable_idx, "VB-Cable"))
+        if _speaker_idx is not None and _speaker_idx != _cable_idx:
+            devices.append((_speaker_idx, f"Speaker → {_speaker_name}"))
+        if not devices:
+            log.warning("[playback] /play: no output devices configured")
+            return jsonify({"status": "ok", "warn": "no output devices"}), 200
         STT_MUTE_LOCK.touch()
         try:
             threads = [
@@ -1196,6 +1257,7 @@ if __name__ == "__main__":
         (status_loop,                    "status",     {}),
         (event_listener,                 "events",     {}),
         (aec_loop,      "aec",      {}),
+        (device_watch_loop,              "device-watch", {}),
     ]
     # Legacy perceiver: kept in code, off by default. The reaction path uses /window.
     if PERCEIVER_ENABLED:

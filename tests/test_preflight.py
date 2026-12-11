@@ -26,6 +26,7 @@ def reg(monkeypatch):
     monkeypatch.setattr(orch, "_read_registry", lambda: state)
     monkeypatch.setattr(orch, "_lora_state", {"key": object(), "field": None, "applied": None})
     monkeypatch.setattr(orch, "REACTION_TRANSPORT", "completion")
+    monkeypatch.setattr(orch, "_backend", "llamacpp")   # independent of MODEL_BACKEND in .env
     return state
 
 
@@ -64,13 +65,29 @@ def test_chat_transport_logs_model_name(reg, monkeypatch):
     assert orch._applied_adapter_version().startswith("chat:")
 
 
-@pytest.mark.parametrize("explicit,direct,expected", [
-    ("", True, "chat"), ("", False, "completion"), ("completion", True, "completion"), ("chat", False, "chat"),
+@pytest.mark.parametrize("explicit,backend,expected", [
+    ("", "hf", "chat"), ("", "llamacpp", "completion"), ("", "lmstudio", "chat"),
+    ("completion", "hf", "chat"), ("completion", "lmstudio", "chat"),   # no /completion off llama.cpp
+    ("chat", "llamacpp", "chat"), ("completion", "llamacpp", "completion"),
 ])
-def test_transport_auto(monkeypatch, explicit, direct, expected):
+def test_transport_auto(monkeypatch, explicit, backend, expected):
     monkeypatch.setattr(orch, "REACTION_TRANSPORT", explicit)
-    monkeypatch.setattr(orch, "_direct_mode", direct)
+    monkeypatch.setattr(orch, "_backend", backend)
     assert orch._transport() == expected
+
+
+@pytest.mark.parametrize("backend,url_attr,model_attr", [
+    ("llamacpp", "LLM_URL", "LLM_MODEL"), ("lmstudio", "LMSTUDIO_URL", "LMSTUDIO_MODEL"), ("hf", "HF_URL", "HF_MODEL"),
+])
+def test_backend_endpoint(monkeypatch, backend, url_attr, model_attr):
+    monkeypatch.setattr(orch, "_backend", backend)
+    monkeypatch.setattr(orch, url_attr, "http://example:1/v1/chat/completions")
+    monkeypatch.setattr(orch, model_attr, f"m-{backend}")
+    url, _, model = orch._backend_endpoint()
+    assert (url, model) == ("http://example:1/v1/chat/completions", f"m-{backend}")
+    assert orch._model_base_url()[0] == "http://example:1"
+    if backend != "llamacpp":
+        assert orch._applied_adapter_version() == f"chat:m-{backend}"
 
 
 def test_preflight_fails_on_grammar_mismatch(reg, monkeypatch, tmp_path):

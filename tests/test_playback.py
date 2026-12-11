@@ -1,4 +1,4 @@
-"""Playback sequencer timelines (spec section 2 + confirmed decisions A/B/C/E)."""
+"""Playback sequencer timelines (single-token slots + simultaneous Warudo & ready TTS)."""
 
 import pytest
 
@@ -6,8 +6,9 @@ import playback
 from playback import Clip, Sequencer
 from tag_parser import parse
 
-EX1 = "Ben you need to use your alt, {anim:shrug}{expr:sad} [sigh] he never listens."
-EX2 = "{anim:laugh}[laugh] that was a great move!"
+EX1 = "Ben you need to use your alt, <unused19><unused1> <unused25> he never listens."
+EX2 = "<unused10><unused22> that was a great move!"
+EX3 = "<unused11> that was so funny! <unused3> <unused22>"
 
 
 class World:
@@ -123,7 +124,23 @@ def test_example_2_timeline():
     assert trace.complete_t == pytest.approx(2.2)
 
 
-# ─── Decisions A / B / E ──────────────────────────────────
+def test_example_3_simultaneous_act_and_speak_then_expr_and_vocal():
+    # [animation_bounce] + play_audio("that was so funny!") -> [expression_joy] + [laugh]
+    w = World({"that was so funny!": 1.4, "[laugh]": 0.7},
+              ready={"that was so funny!": 0.3, "[laugh]": 1.0})
+    trace = seq(w).play(parse(EX3))
+    assert timeline(w)[:6] == [
+        (0.3, "act", (None, "bounce")),              # waited until TTS was ready at 0.3s
+        (0.3, "play", "that was so funny!"),         # fired simultaneously with animation
+        (1.7, "end", "that was so funny!"),
+        (1.7, "act", ("joy", None)),                 # fired right as clip 1 ended & [laugh] was ready
+        (1.7, "play", "[laugh]"),
+        (2.4, "end", "[laugh]"),
+    ]
+    assert trace.complete_t == pytest.approx(2.4)
+
+
+# ─── Simultaneous Act + Speak & vocal runs ────────────────
 
 def test_long_vocal_delays_speech_until_vocal_ends():
     w = World({"Ben you need to use your alt,": 2.0, "[sigh]": 2.0, "he never listens.": 1.5})
@@ -131,16 +148,16 @@ def test_long_vocal_delays_speech_until_vocal_ends():
     assert (4.0, "play", "he never listens.") in w.events     # max(2+1, 2+2) = 4.0
 
 
-def test_action_beat_without_vocal_still_leads_by_one_second():
+def test_action_beat_before_speak_fires_simultaneously_with_speech():
     w = World({"nice one ben.": 1.0, "you earned that one.": 1.0})
-    seq(w).play(parse("nice one ben. {expr:joy} you earned that one."))
+    seq(w).play(parse("nice one ben. <unused3> you earned that one."))
     assert (1.0, "act", ("joy", None)) in w.events
-    assert (2.0, "play", "you earned that one.") in w.events
+    assert (1.0, "play", "you earned that one.") in w.events
 
 
 def test_vocal_only_runs_play_back_to_back():
     w = World({"we lost that one.": 1.0, "[sigh]": 0.5, "[groan]": 0.7, "again.": 0.4})
-    seq(w).play(parse("we lost that one. [sigh][groan] again."))
+    seq(w).play(parse("we lost that one. <unused25><unused27> again."))
     plays = [(t, x) for t, k, x in w.events if k == "play"]
     assert plays == [(0.0, "we lost that one."), (1.0, "[sigh]"), (1.5, "[groan]"), (2.2, "again.")]
     assert not any(k == "act" for _, k, _ in w.events)
@@ -148,7 +165,7 @@ def test_vocal_only_runs_play_back_to_back():
 
 def test_group_fires_with_first_of_multiple_bound_vocals():
     w = World({"[sigh]": 0.5, "[groan]": 0.5, "whatever you say": 1.0})
-    seq(w).play(parse("{anim:shrug}{expr:sad}[sigh][groan] whatever you say"))
+    seq(w).play(parse("<unused19><unused1><unused25><unused27> whatever you say"))
     assert w.events[:5] == [(0.0, "act", ("sad", "shrug")), (0.0, "play", "[sigh]"), (0.5, "end", "[sigh]"),
                             (0.5, "play", "[groan]"), (1.0, "end", "[groan]")]
     assert (1.0, "play", "whatever you say") in w.events      # max(0+1.0, 1.0)
@@ -156,14 +173,14 @@ def test_group_fires_with_first_of_multiple_bound_vocals():
 
 def test_trailing_action_fires_at_end_and_completes_immediately():
     w = World({"that's so dumb.": 1.0})
-    trace = seq(w).play(parse("that's so dumb. {anim:laugh}"))
+    trace = seq(w).play(parse("that's so dumb. <unused10>"))
     assert (1.0, "act", (None, "laugh")) in w.events
     assert trace.complete_t == pytest.approx(1.0)
 
 
 def test_trailing_action_with_vocal_completes_after_vocal():
     w = World({"that's so dumb.": 1.0, "[laugh]": 0.9})
-    trace = seq(w).play(parse("that's so dumb. {anim:laugh}[laugh]"))
+    trace = seq(w).play(parse("that's so dumb. <unused10><unused22>"))
     assert trace.complete_t == pytest.approx(1.9)
 
 
@@ -175,18 +192,19 @@ def test_leading_speak_plays_first_with_no_action():
 
 # ─── Pre-synthesis, underrun, failure ─────────────────────
 
-def test_underrun_waits_and_timing_follows_actual_times():
+def test_underrun_waits_for_tts_so_warudo_and_audio_stay_synced():
     w = World({"first bit here,": 1.0, "second bit here.": 1.0},
               ready={"first bit here,": 0.4, "second bit here.": 3.0})
-    trace = seq(w).play(parse("first bit here, {expr:joy} second bit here."))
+    trace = seq(w).play(parse("first bit here, <unused3> second bit here."))
     plays = [(t, x) for t, k, x in w.events if k == "play"]
     assert plays == [(0.4, "first bit here,"), (3.0, "second bit here.")]
     first, act, second = trace.entries
-    # the opening clip's wait is synthesis latency, logged separately from mid-reply underruns
     assert first["scheduled_t"] == 0.0 and first["actual_t"] == pytest.approx(0.4) and first["first_clip_ms"] == 400
     assert "underrun_ms" not in first
-    assert act["actual_t"] == pytest.approx(1.4)                   # fired when clip 1 actually ended
-    assert second["scheduled_t"] == pytest.approx(2.4) and second["underrun_ms"] == 600
+    # Act waited until "second bit here." finished synthesizing at 3.0s so Warudo + TTS fired together
+    assert act["scheduled_t"] == pytest.approx(1.4) and act["actual_t"] == pytest.approx(3.0)
+    assert act["underrun_ms"] == 1600
+    assert second["actual_t"] == pytest.approx(3.0)
 
 
 def test_failed_vocal_still_fires_action_on_time():
@@ -201,8 +219,9 @@ def test_failed_vocal_still_fires_action_on_time():
 
 def test_failed_speak_is_skipped():
     w = World({"b part here.": 1.0}, fail={"a part here,"})
-    seq(w).play(parse("a part here, {expr:joy} b part here."))
+    seq(w).play(parse("a part here, <unused3> b part here."))
     assert w.events[0] == (0.0, "act", ("joy", None))
+    assert w.events[1] == (0.0, "play", "b part here.")
 
 
 def test_trace_shape_is_loggable():
@@ -218,7 +237,7 @@ def test_trace_shape_is_loggable():
 
 def test_noop_plan_does_nothing():
     w = World({})
-    trace = seq(w).play(parse("{expr:joy}"))
+    trace = seq(w).play(parse("<unused3>"))
     assert w.events == [] and trace.entries == []
 
 
@@ -241,7 +260,7 @@ def test_no_reset_when_reply_never_set_expression():
 def test_pending_reset_cancelled_when_new_reply_starts_inside_delay():
     w = World({"ugh fine then.": 1.0, "okay next one now": 1.0})
     s = seq(w, reset_delay_s=2.0)
-    s.play(parse("{expr:sad} ugh fine then."))
+    s.play(parse("<unused1> ugh fine then."))
     w.t += 0.5                                   # new reply 0.5 s later, before the 2 s reset
     w.t0 = None
     s.play(parse("okay next one now"))
@@ -253,7 +272,7 @@ def test_pending_reset_cancelled_when_new_reply_starts_inside_delay():
 def test_reset_fires_after_delay_when_not_interrupted():
     w = World({"ugh fine then.": 1.0})
     s = seq(w, reset_delay_s=2.0)
-    s.play(parse("{expr:sad} ugh fine then."))
+    s.play(parse("<unused1> ugh fine then."))
     w.run_timers(until=w.t + 2.0)
     assert any(x == ("relaxed", None) for _, k, x in w.events if k == "act")
 

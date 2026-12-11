@@ -386,3 +386,135 @@ def test_window_does_not_hold_lock_during_processing(monkeypatch, tmp_path):
     frame_window.save_frames(sel, tmp_path / "imagelog", 64)
     th.join(2)
     assert len(captured) == 5 and max(captured) < 0.02
+
+
+# ─── frame_window: vision-memory crops (full-res, before downscale) ──
+
+def _big_b64(w=1280, h=720, color=(30, 60, 90)):
+    im = Image.new("RGB", (w, h), color)
+    buf = io.BytesIO(); im.save(buf, format="JPEG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def test_save_crops_cuts_mid_frame_at_full_res(tmp_path):
+    imagelog = tmp_path / "imagelog"
+    entries = [(1761300000.0 + i, _big_b64()) for i in range(5)]
+    saved = frame_window.save_frames(entries, imagelog, width=320, window_id="wc")
+    crops = frame_window.save_crops(entries, saved, imagelog, {"avatar": (0.75, 0.5, 0.25, 0.5)}, "3x2", 0.15)
+    assert [c["region"] for c in crops] == ["avatar"] + ["tile"] * 6
+    assert {c["frame_id"] for c in crops} == {"wc-03"}                      # middle of 5
+    av = crops[0]
+    assert av["bbox"] == [960, 360, 1280, 720]                            # source-frame pixels, not 320 px
+    img = Image.open(tmp_path / av["path"])
+    assert img.size == (320, 360) and "/w-wc/crops/" in av["path"]
+    assert crops[-1]["bbox"][2:] == [1280, 720]                           # edge tile ends on the frame edge
+
+
+def test_save_crops_all_frames_and_obs_source_replaces_bbox(tmp_path):
+    imagelog = tmp_path / "imagelog"
+    entries = [(1.0 + i, _big_b64()) for i in range(3)]
+    saved = frame_window.save_frames(entries, imagelog, width=320, window_id="wa")
+    crops = frame_window.save_crops(entries, saved, imagelog, {"avatar": (0.5, 0.5, 0.5, 0.5)}, "2x1", 0.0,
+                                    which="all", sources={"avatar": _big_b64(400, 600)})
+    tiles = [c for c in crops if c["region"] == "tile"]
+    avatars = [c for c in crops if c["region"] == "avatar"]
+    assert len(tiles) == 3 * 2
+    assert len(avatars) == 1 and avatars[0]["bbox"] == [0, 0, 400, 600]   # whole OBS source, not the bbox
+    assert Image.open(tmp_path / avatars[0]["path"]).size == (400, 600)
+
+
+def test_save_crops_without_frames_is_empty(tmp_path):
+    assert frame_window.save_crops([], {"window_id": None, "frames": []}, tmp_path / "imagelog") == []
+
+
+# ─── ReactionEngine: vision-memory hooks ──────────────────
+
+def _vmem_engine(recall_fn=None, ingest_fn=None, logger=None):
+    fx = json.loads(FIXTURE.read_text())
+    prompts = []
+    eng = orch.ReactionEngine(
+        system="You are Rachel.", model_fn=lambda t: prompts.append(prompt_format.render(t)) or fx["model_output"],
+        frames_fn=lambda s: {"window_id": "wv", "frames": fx["frames"], "chat": [],
+                             "crops": [{"path": "imagelog/x/crops/03-avatar.jpg", "region": "avatar"}]},
+        player=FakeSpeaker(), row_logger=logger or FakeLogger(), clock=Clock(fx["start"]),
+        recall_fn=recall_fn, vmem_ingest_fn=ingest_fn, session_id="live-test")
+    eng.on_speech("look at this"); eng.clock.advance(11)
+    return eng, prompts
+
+
+def test_recall_labels_become_prompt_lines_and_are_logged():
+    seen = {}
+
+    def recall(fw, sid, now):
+        seen.update(sid=sid, crops=fw["crops"])
+        return {"labels": ["rachel_beret"], "hits": [{"id": "x-1", "collection": "vmem_exemplars", "sim": 0.91}]}
+
+    eng, prompts = _vmem_engine(recall_fn=recall)
+    rec = eng.tick()
+    assert "[RECALL] This looks like rachel beret." in prompts[0]
+    assert rec["vmem_recall"]["labels"] == ["rachel_beret"] and seen["sid"] == "live-test"
+    assert "[RECALL]" in eng.history[-1]["user"]          # history keeps the window text the model saw
+
+
+def test_vision_memory_failures_never_break_a_reaction():
+    def boom(*a, **k):
+        raise RuntimeError("vmem down")
+
+    eng, prompts = _vmem_engine(recall_fn=boom, ingest_fn=boom)
+    rec = eng.tick()
+    assert rec is not None and rec["vmem_recall"] is None
+    assert "[RECALL]" not in prompts[0]
+
+
+def test_ingest_hook_gets_window_and_meta():
+    calls = []
+    eng, _ = _vmem_engine(ingest_fn=lambda fw, meta: calls.append((fw["window_id"], meta)))
+    eng.tick()
+    (wid, meta), = calls
+    assert wid == "wv" and meta["session_id"] == "live-test" and meta["input_kind"] == "frames+speech"
+
+
+def test_row_with_recall_rebuilds_byte_identical_prompt(tmp_path):
+    from training import row_prompt
+    from training.training_logger import ReactionRowLogger, iter_rows
+    recall = lambda fw, sid, now: {"labels": ["hela"], "hits": []}
+    eng, prompts = _vmem_engine(recall_fn=recall, logger=ReactionRowLogger(tmp_path))
+    eng.tick()
+    eng.on_speech("again"); eng.clock.advance(11)
+    eng.tick()
+    rows = list(iter_rows(tmp_path))
+    by_id = {r["id"]: r for r in rows}
+    for row, prompt in zip(rows, prompts):
+        assert prompt_format.render(row_prompt.turns_for_row(row, by_id, "You are Rachel.")) == prompt
+
+
+def test_vmem_recall_http_adapter(monkeypatch):
+    sent = {}
+
+    class R:
+        def __init__(self, data): self.data = data
+        def json(self): return self.data
+
+    def ok(url, json=None, timeout=None):
+        sent.update(url=url, body=json, timeout=timeout)
+        return R({"ready": True, "results": [
+            {"id": "x-1", "collection": "vmem_exemplars", "sim": 0.93, "metadata": {"label": "rachel_beret"}},
+            {"id": "imagelog/a/f02.jpg", "collection": "vmem_frames", "sim": 0.88, "metadata": {"window_id": "w0"}}]})
+
+    fw = {"frames": [{"path": "f1"}, {"path": "f2"}, {"path": "f3"}],
+          "crops": [{"path": "c-avatar", "region": "avatar"}, {"path": "c-t00", "region": "tile"}]}
+    monkeypatch.setattr(orch.requests, "post", ok)
+    rec = orch._vmem_recall(fw, "live-x", 1000.0)
+    assert rec["labels"] == ["rachel_beret"] and len(rec["hits"]) == 2          # frame hits logged, not labels
+    assert sent["body"]["image_paths"] == ["f2", "c-avatar"]                    # middle frame + named crops, no tiles
+    assert sent["body"]["exclude_session"] == "live-x"
+    assert sent["body"]["exclude_after_ts"] == 1000.0 - orch.VMEM_EXCLUDE_RECENT_S
+    assert sent["timeout"] == (orch.VMEM_QUERY_TIMEOUT_S, orch.VMEM_QUERY_TIMEOUT_S)
+
+    def slow(*a, **k):
+        raise orch.requests.exceptions.ReadTimeout()
+    monkeypatch.setattr(orch.requests, "post", slow)
+    assert orch._vmem_recall(fw, "live-x", 1000.0) is None
+    monkeypatch.setattr(orch.requests, "post", lambda *a, **k: R({"ready": False, "results": []}))
+    assert orch._vmem_recall(fw, "live-x", 1000.0) is None
+    assert orch._vmem_recall({"frames": [], "crops": []}, "live-x", 1.0) is None

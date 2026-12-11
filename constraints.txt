@@ -1,0 +1,6 @@
+# Applied to every install in setup_venv.ps1 (pip -c): keeps the CUDA torch build in place.
+# A bare `pip install <something>` can otherwise pull the CPU-only torch from PyPI (2026-12-06).
+# ==2.10.0 also matches the local build 2.10.0+cu128.
+torch==2.10.0
+torchaudio==2.10.0
+torchvision==0.25.0

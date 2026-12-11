@@ -23,9 +23,15 @@ from config import REACTION_HISTORY_PAIRS   # noqa: E402
 SESSION_GAP_S = 30 * 60   # a gap longer than this between rows starts a new stream session
 
 
+def recall_labels(row: dict) -> list[str] | None:
+    """Vision-memory labels the engine put in this row's prompt (vmem_recall, optional; old rows → None)."""
+    return (row.get("vmem_recall") or {}).get("labels")
+
+
 def window_text(row: dict) -> str:
     return prompt_format.format_window_text(
         row["speech"], row["chat"], len(row["frame_paths"]), row["window_start"], row["window_end"],
+        recall_labels(row),
     )
 
 
@@ -44,7 +50,7 @@ def turns_for_row(row: dict, by_id: dict[str, dict], system: str | None = None) 
     system = system if system is not None else prompt_format.load_system_prompt()
     return prompt_format.build_reaction_messages(
         system, history_for(row, by_id), row["frame_paths"], row["speech"], row["chat"],
-        row["window_start"], row["window_end"],
+        row["window_start"], row["window_end"], recall_labels(row),
     )
 
 

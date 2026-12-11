@@ -50,12 +50,21 @@ def test_collator_trains_only_on_completion():
         "sys", [{"user": "earlier", "assistant": "old reply"}],
         [f"tests/fixtures/window_0001/f0{i}.jpg" for i in (1, 2)],
         [{"t": 1.0, "text": "hey"}], [], 0.0, 10.0)
-    ex = prompt_format.render_training_example(turns, "nice {expr:joy} one")
+    ex = prompt_format.render_training_example(turns, "nice <unused3> one")
     col = tn.ReactionCollator(CharTok(), ROOT, max_len=100000)
     enc = col([ex])
     ids, labels = enc["input_ids"][0].tolist(), enc["labels"][0].tolist()
     trained = "".join(chr(t) for t, l in zip(ids, labels) if l != -100)
-    assert trained == "nice {expr:joy} one<turn|>"
+    assert trained == "nice <unused3> one<turn|>"
+
+
+def test_worst_case_row_picks_most_frames_then_longest_text():
+    rows = [
+        {"id": "short-4f", "images": ["a"] * 4, "prompt": "x" * 500, "completion": "y"},
+        {"id": "short-10f", "images": ["a"] * 10, "prompt": "x" * 10, "completion": "y"},
+        {"id": "long-10f", "images": ["a"] * 10, "prompt": "x" * 200, "completion": "y" * 50},
+    ]
+    assert tn.worst_case_row(rows)["id"] == "long-10f"
 
 
 # ─── Dataset builder ──────────────────────────────────────
@@ -154,6 +163,15 @@ def test_registry_promote_and_rollback_are_pointer_moves(tmp_path):
     assert [x["version"] for x in registry.load(p)["adapters"]] == ["a", "b"]
 
 
+def test_bootstrap_adapter_with_text_data_range(pipe):
+    tmp, rows, cur, sessions, ids = pipe
+    registry.save({"adapters": [{"version": "v7", "status": "promoted", "parent": None,
+                                 "data_range": "TrainingSets/version7 (bootstrap)"}], "current": "v7"},
+                  tmp / "registry.json")
+    m = _build(tmp, rows, cur)
+    assert m["data_range"]["nights"] == ["2026-10-20", "2026-10-21"] and m["parent"] == "v7"
+
+
 def test_committed_registry_shape():
     reg = json.loads((ROOT / "adapters" / "registry.json").read_text())
     assert set(reg) >= {"adapters", "current"}
@@ -185,10 +203,11 @@ def test_eval_run_promotes_or_rejects(tmp_path, monkeypatch):
     registry.register({"version": "good", "parent": None, "data_range": {}}, reg)
     registry.register({"version": "bad", "parent": None, "data_range": {}}, reg)
 
-    def gen(version, turns):
+    def gen(version, turns, seed=0):
         if version == "bad":
-            return "{expr:joy} want me to help you with that? happy to help"
-        return "hela {expr:joy} is cooking. you know it."
+            return "<unused3> want me to help you with that? happy to help"
+        # passes every core probe, including self-who / self-outfit (first person + her outfit)
+        return "hela <unused3> is cooking. i'm in my blue sleeves for it."
 
     judge = lambda row, sys_, note: {"scores": {k: 4 for k in eg.reviewer.SCORE_KEYS}}
     r = eg.run("bad", generate=gen, judge=judge, registry_path=reg)

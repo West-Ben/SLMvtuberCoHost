@@ -4,6 +4,7 @@
 # Python / tooling caches
 __pycache__/
 .venv/
+.venv-setup.log
 src/control_panel/state.json
 *.pyc
 .pytest_cache/
@@ -48,3 +49,8 @@ rachael_loading_terminal.html
 
 # Local-only docs
 CLAUDE.md
+
+# Vision memory (vision_memory.py): embedder weights, DB, per-layout regions
+models/
+rachel_vmem_db/
+vision_regions.json

@@ -81,6 +81,7 @@ from config import (
     OBS_BRIDGE_URL,
     LLM_URL, LLM_TOKEN, LLM_MODEL,
     HF_URL, HF_TOKEN, HF_MODEL,
+    MODEL_BACKEND, LMSTUDIO_URL, LMSTUDIO_MODEL,
     SPEAK_URL,
     STT_MUTE_LOCK,
     CHAT_SUMMARY_KEEP, CHAT_WINDOW_LINES,
@@ -91,7 +92,9 @@ from config import (
     SILENCE_THRESHOLD, SILENCE_POLL,
     BEN_BUFFER_WINDOW_S,
     VISION_STALE_WARN_S, VISION_STALE_DROP_S,
+    VMEM_ENABLED, VMEM_INGEST, VMEM_TOP_K, VMEM_MIN_SIM, VMEM_EXCLUDE_RECENT_S, VMEM_QUERY_TIMEOUT_S,
 )
+import vision_memory
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [orch] %(message)s")
 log = logging.getLogger(__name__)
@@ -137,7 +140,21 @@ def _enqueue_input(item: dict) -> None:
 _session        = None   # SessionManager
 _logger         = None   # TrainingLogger
 _session_logger = None   # SessionLogger
-_direct_mode    = False
+_backend        = MODEL_BACKEND          # llamacpp | lmstudio | hf — --direct forces hf
+_direct_mode    = _backend == "hf"       # legacy name: "the HF endpoint answers"
+
+
+def _backend_endpoint() -> tuple[str, str, str]:
+    """(url, token, model) of the server that answers reactions, per MODEL_BACKEND."""
+    if _backend == "hf":
+        return HF_URL, HF_TOKEN, HF_MODEL
+    if _backend == "lmstudio":
+        return LMSTUDIO_URL, "lm-studio", LMSTUDIO_MODEL
+    return LLM_URL, LLM_TOKEN, LLM_MODEL
+
+
+def _backend_label() -> str:
+    return {"hf": "HF endpoint", "lmstudio": "LM Studio"}.get(_backend, "local llama.cpp")
 
 # Ben's mic utterances accumulated between timer fires
 _ben_lock:   threading.Lock = threading.Lock()
@@ -504,12 +521,13 @@ def _call_llm(
         # v6: reasoning_content and content are already separate — do not re-stitch.
         return (full_text, expression, animation, full_reasoning)
 
-    # Normalise local URL to the chat-completions endpoint regardless of how
-    # LLM_URL is written (bare host, /v1, or full path).
-    base = re.sub(r"/v1/chat/completions$", "", LLM_URL.rstrip("/"))
+    # Normalise local URL (LLM_URL or LMSTUDIO_URL) to the chat-completions endpoint
+    # regardless of how it is written (bare host, /v1, or full path).
+    local_url, local_token, local_model = _backend_endpoint()
+    base = re.sub(r"/v1/chat/completions$", "", local_url.rstrip("/"))
     base = re.sub(r"/v1$", "", base)
     url  = f"{base}/v1/chat/completions"
-    r = _stream_chat_completions(url, LLM_TOKEN, LLM_MODEL, messages)
+    r = _stream_chat_completions(url, local_token, local_model, messages)
     if r is None:
         return None
     full_text, full_reasoning, expression, animation = r
@@ -941,6 +959,12 @@ class ReactionEngine:
       frames_fn(seconds) -> {"window_id", "frames": [{"path", "t"}], "chat": [...]}
       player: .play(plan) -> PlaybackTrace            playback.Sequencer (blocks until the reply ends)
       row_logger: .log_reaction(record) -> row_id     (training/training_logger.py)
+      vmem_ingest_fn(fw, meta)                        fire-and-forget vision-memory ingest (VMEM_INGEST)
+      recall_fn(fw, session_id, now) -> dict | None   vision-memory recall (VMEM_ENABLED):
+                                                      {"labels", "hits"}; labels → [RECALL] lines
+
+    Vision memory never raises into or blocks the reaction: both hooks are
+    wrapped, recall has a hard timeout, and failures just mean no recall.
 
     The row is logged after playback so it carries the PlaybackTrace; a
     playback error is caught and the row is still logged.
@@ -951,8 +975,11 @@ class ReactionEngine:
                  adapter_version_fn=lambda: None, sampling: dict | None = None,
                  history_pairs: int = REACTION_HISTORY_PAIRS,
                  stream_active_fn=lambda: True, mute_fn=lambda: False,
-                 silence_s: float = SILENCE_THRESHOLD):
+                 silence_s: float = SILENCE_THRESHOLD,
+                 vmem_ingest_fn=None, recall_fn=None, session_id: str | None = None):
         self.system = system
+        self.vmem_ingest_fn, self.recall_fn = vmem_ingest_fn, recall_fn
+        self.session_id = session_id or f"live-{datetime.fromtimestamp(clock()):%Y%m%d-%H%M%S}"
         self.prompt_version = prompt_format.prompt_version(system)
         self.model_fn, self.frames_fn, self.player, self.row_logger = model_fn, frames_fn, player, row_logger
         self.clock = clock
@@ -1026,10 +1053,24 @@ class ReactionEngine:
             if c.get("t", 0) >= window.start and (c.get("user"), c.get("text")) not in seen
         ]
         chat.sort(key=lambda c: c["t"])
+        kind = input_kind(window.speech, chat)
+
+        if self.vmem_ingest_fn and fw.get("window_id"):
+            try:
+                self.vmem_ingest_fn(fw, {"ts": window.end, "input_kind": kind, "session_id": self.session_id})
+            except Exception as e:
+                log.debug(f"[vmem] ingest hook failed: {e}")
+        recall = None
+        if self.recall_fn and frames:
+            try:
+                recall = self.recall_fn(fw, self.session_id, window.end)
+            except Exception as e:
+                log.debug(f"[vmem] recall hook failed: {e}")
 
         history = [{"user": h["user"], "assistant": h["assistant"]} for h in self.history]
         turns = prompt_format.build_reaction_messages(
             self.system, history, frames, window.speech, chat, window.start, window.end,
+            (recall or {}).get("labels"),
         )
         t0 = time.perf_counter()
         raw = self.model_fn(turns)
@@ -1046,7 +1087,7 @@ class ReactionEngine:
             "window_start":    window.start,
             "window_end":      window.end,
             "flush_reason":    window.reason,
-            "input_kind":      input_kind(window.speech, chat),
+            "input_kind":      kind,
             "frame_paths":     frames,
             "speech":          window.speech,
             "chat":            chat,
@@ -1059,6 +1100,7 @@ class ReactionEngine:
             "plan":            plan.to_dict(),
             "parse_flags":     plan.flags,
             "playback_trace":  None,
+            "vmem_recall":     recall,
         }
         log.info(f"[react] {window.reason} {record['input_kind']} {len(frames)}f {latency_ms}ms "
                  f"flags={plan.flags} → {raw[:100]!r}")
@@ -1112,9 +1154,64 @@ def _fetch_window_frames(seconds: float) -> dict:
         return {}
 
 
+# ── Vision memory (server.py /vmem/*) — never raises, never blocks a reaction ──
+
+_VMEM_URL = SPEAK_URL.rsplit("/", 1)[0]
+_vmem_counters = {"ingest_ok": 0, "ingest_failed": 0, "recall_ok": 0, "recall_failed": 0, "recall_not_ready": 0}
+
+
+def _vmem_ingest(fw: dict, meta: dict) -> None:
+    """POST /vmem/ingest from a daemon thread; failures are swallowed and counted."""
+    def _post():
+        try:
+            game = (_fetch_context().get("stream") or {}).get("game", "")
+            requests.post(f"{_VMEM_URL}/vmem/ingest", json={
+                "window_id": fw.get("window_id"),
+                "frame_paths": [f["path"] for f in fw.get("frames", [])],
+                "crop_paths": fw.get("crops", []),
+                "meta": {**meta, "game": game},
+            }, timeout=3).raise_for_status()
+            _vmem_counters["ingest_ok"] += 1
+        except Exception:
+            _vmem_counters["ingest_failed"] += 1
+    threading.Thread(target=_post, name="vmem-ingest", daemon=True).start()
+
+
+def _vmem_recall(fw: dict, session_id: str, now: float) -> dict | None:
+    """
+    Query with the window's middle frame + its named-region crops (avatar, HUD…;
+    not tiles), excluding this session's last VMEM_EXCLUDE_RECENT_S. Exemplar
+    hits become labels ([RECALL] lines); frame hits are logged only. None on
+    timeout / error / not ready.
+    """
+    paths = [p for p in [vision_memory.mid_frame([f["path"] for f in fw.get("frames", [])])] if p]
+    paths += [c["path"] for c in fw.get("crops", []) if c.get("region") not in (None, "tile")]
+    if not paths:
+        return None
+    try:
+        r = requests.post(f"{_VMEM_URL}/vmem/query", json={
+            "image_paths": paths, "collections": [vision_memory.EXEMPLARS, vision_memory.FRAMES],
+            "k": VMEM_TOP_K, "min_sim": VMEM_MIN_SIM,
+            "exclude_session": session_id, "exclude_after_ts": now - VMEM_EXCLUDE_RECENT_S,
+        }, timeout=(VMEM_QUERY_TIMEOUT_S, VMEM_QUERY_TIMEOUT_S))
+        data = r.json()
+    except Exception:
+        _vmem_counters["recall_failed"] += 1
+        return None
+    if not data.get("ready"):
+        _vmem_counters["recall_not_ready"] += 1
+        return None
+    _vmem_counters["recall_ok"] += 1
+    hits = [{"id": h["id"], "collection": h["collection"], "sim": h["sim"],
+             **({"label": h["metadata"]["label"]} if h["metadata"].get("label") else {})}
+            for h in data.get("results", [])]
+    labels = [h["label"] for h in hits if h["collection"] == vision_memory.EXEMPLARS and h.get("label")]
+    return {"labels": labels[:VMEM_TOP_K], "hits": hits}
+
+
 def _model_base_url() -> tuple[str, str]:
     """(base_url without /v1..., token) for the reaction model."""
-    url, token = (HF_URL, HF_TOKEN) if _direct_mode else (LLM_URL, LLM_TOKEN)
+    url, token, _ = _backend_endpoint()
     base = re.sub(r"/(v1/)?(chat/)?completions$", "", url.rstrip("/"))
     return re.sub(r"/v1$", "", base), token
 
@@ -1123,8 +1220,11 @@ _chat_transport_warned = False
 
 
 def _transport() -> str:
-    """Effective transport: explicit REACTION_TRANSPORT, else chat for --direct (HF has no /completion), completion locally."""
-    return REACTION_TRANSPORT or ("chat" if _direct_mode else "completion")
+    """Effective transport: chat unless llama.cpp answers (LM Studio / HF have no /completion);
+    for llama.cpp, explicit REACTION_TRANSPORT else completion."""
+    if _backend != "llamacpp":
+        return "chat"
+    return REACTION_TRANSPORT or "completion"
 
 
 def _reaction_model_call(turns: list) -> str | None:
@@ -1164,7 +1264,7 @@ def _reaction_model_call(turns: list) -> str | None:
                             "train/inference byte-identity is NOT guaranteed")
                 _chat_transport_warned = True
             r = requests.post(f"{base}/v1/chat/completions", headers=headers, json={
-                "model": HF_MODEL if _direct_mode else LLM_MODEL,
+                "model": _backend_endpoint()[2],
                 "messages": prompt_format.to_chat_messages(turns, REPO_ROOT),
                 "max_tokens": REACTION_MAX_TOKENS, "stream": False,
                 "chat_template_kwargs": {"enable_thinking": False},
@@ -1231,14 +1331,15 @@ def _llamacpp_lora_field() -> list | None:
 def _applied_adapter_version() -> str:
     """What actually served this reaction — logged as adapter_version in every row."""
     if _transport() != "completion":
-        return f"chat:{HF_MODEL if _direct_mode else LLM_MODEL}"
+        return f"chat:{_backend_endpoint()[2]}"
     return _resolve_lora()["applied"] or "base_core"
 
 
 _engine: ReactionEngine | None = None
 
 
-def _make_engine(row_logger=None, player=None) -> ReactionEngine:
+def _make_engine(row_logger=None, player=None, ingest: bool = VMEM_INGEST) -> ReactionEngine:
+    """ingest=False for printed-only reactions (--text, preflight) so they don't land in vision memory."""
     return ReactionEngine(
         system=prompt_format.load_system_prompt(),
         model_fn=_reaction_model_call,
@@ -1249,6 +1350,8 @@ def _make_engine(row_logger=None, player=None) -> ReactionEngine:
         sampling={**REACTION_SAMPLING, "max_tokens": REACTION_MAX_TOKENS, "transport": _transport()},
         stream_active_fn=lambda: _stream_active(_fetch_context()),
         mute_fn=STT_MUTE_LOCK.exists,
+        vmem_ingest_fn=_vmem_ingest if ingest else None,
+        recall_fn=_vmem_recall if VMEM_ENABLED else None,
     )
 
 
@@ -1392,12 +1495,14 @@ def get_status():
     with acc._lock:
         speech_n, chat_n, direct, age = len(acc.speech), len(acc.chat), acc.direct, now - acc.start
     return jsonify({
-        "mode": REACTION_MODE, "engine": True, "transport": _transport(),
+        "mode": REACTION_MODE, "engine": True, "transport": _transport(), "backend": _backend,
         "busy": _engine.busy, "muted": STT_MUTE_LOCK.exists(), "vad_idle": _engine.vad_idle(),
         "speech_n": speech_n, "chat_n": chat_n, "direct": direct, "window_age_s": round(age, 1),
         "quiet_for_s": round(now - _engine.last_spoke_at, 1),
         "last_reaction": _engine.last_reaction, "adapter": _lora_state.get("applied") or "base_core",
         "prompt_version": _engine.prompt_version,
+        "vmem": {"ingest": _engine.vmem_ingest_fn is not None, "recall": _engine.recall_fn is not None,
+                 **_vmem_counters},
     })
 
 
@@ -1406,7 +1511,7 @@ def vision_test():
     """
     Diagnostic: grab the latest screenshot, send it to the LLM with a plain
     'describe this image' prompt, and return the raw response.
-    GET http://localhost:8052/vision-test to verify the model is seeing images.
+    GET http://127.0.0.1:8052/vision-test to verify the model is seeing images.
     """
     ctx = _fetch_context()
     vision_entries = ctx.get("vision", [])
@@ -1430,14 +1535,16 @@ def vision_test():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Rachel V5 Orchestrator")
-    parser.add_argument("--direct", action="store_true", help="Use HF inference endpoint instead of local llama.cpp")
+    parser.add_argument("--direct", action="store_true", help="Use the HF endpoint (overrides MODEL_BACKEND)")
     parser.add_argument("--text", metavar="TEXT", help="One-shot test: send TEXT, print response, exit")
     parser.add_argument("--no-log", action="store_true", help="Disable training logger")
     parser.add_argument("--mode", choices=("frames", "text"), default=REACTION_MODE,
                         help=f"Reaction path (default from REACTION_MODE: {REACTION_MODE})")
     args = parser.parse_args()
 
-    _direct_mode = args.direct
+    if args.direct:
+        _backend = "hf"
+    _direct_mode = _backend == "hf"
     REACTION_MODE = args.mode
 
     # Clear any stale mute lock from a crashed previous run. Normally stt-server
@@ -1452,11 +1559,11 @@ if __name__ == "__main__":
 
     # ── Frames reaction path (Adaptive Loop) ──────────────
     if REACTION_MODE == "frames":
-        log.info(f"Reaction mode: frames → {'HF endpoint' if _direct_mode else 'local llama.cpp'}  "
+        log.info(f"Reaction mode: frames → {_backend_label()}  url={_backend_endpoint()[0]}  "
                  f"transport={_transport()}  adapter={_applied_adapter_version()}")
         if args.text:
             # One-shot: treat TEXT as Ben's speech in a window of the latest frames; print, don't speak or log.
-            _engine = _make_engine(row_logger=None, player=PrintPlayer())
+            _engine = _make_engine(row_logger=None, player=PrintPlayer(), ingest=False)
             _engine.on_speech(args.text)
             record = _engine.react(_engine.acc.flush("oneshot"))
             if record:
@@ -1523,8 +1630,7 @@ if __name__ == "__main__":
 
     # ── One-shot test mode ────────────────────────────────
     if args.text:
-        log.info(f"Test mode → {'HF endpoint' if _direct_mode else 'local llama.cpp'}  "
-                 f"model={HF_MODEL if _direct_mode else LLM_MODEL}")
+        log.info(f"Test mode → {_backend_label()}  model={_backend_endpoint()[2]}")
         ctx           = _fetch_context()
         vision_desc   = _fetch_vision_description()
         context_block = _build_context_block(ctx, vision_description=vision_desc)
@@ -1540,8 +1646,8 @@ if __name__ == "__main__":
             print(f"[expression={expression}  animation={animation}]")
         raise SystemExit(0)
 
-    log.info(f"LLM: {'HF endpoint' if _direct_mode else 'local llama.cpp'}  "
-             f"url={HF_URL if _direct_mode else LLM_URL}  model={HF_MODEL if _direct_mode else LLM_MODEL}")
+    url, _, model = _backend_endpoint()
+    log.info(f"LLM: {_backend_label()}  url={url}  model={model}")
     log.info("Orchestrator starting...")
     _start_background_threads()
     log.info(f"Listening on port {ORCHESTRATOR_PORT}")

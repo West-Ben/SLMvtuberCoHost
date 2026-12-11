@@ -99,9 +99,11 @@ def kill_tree(pid: int, grace_s: float = STOP_GRACE_S, ctrl_break: bool = True):
     """Ctrl-Break (own process group) → terminate → kill, children included."""
     try:
         parent = psutil.Process(pid)
+        procs = [parent] + parent.children(recursive=True)
     except psutil.NoSuchProcess:
         return
-    procs = [parent] + parent.children(recursive=True)
+    except psutil.Error:      # AccessDenied etc. — still try the parent itself
+        procs = [parent]
     if ctrl_break:
         try:
             os.kill(pid, signal.CTRL_BREAK_EVENT)
@@ -113,13 +115,13 @@ def kill_tree(pid: int, grace_s: float = STOP_GRACE_S, ctrl_break: bool = True):
     for p in procs:
         try:
             p.terminate()
-        except psutil.NoSuchProcess:
+        except psutil.Error:
             pass
     _, alive = psutil.wait_procs(procs, timeout=grace_s / 2)
     for p in alive:
         try:
             p.kill()
-        except psutil.NoSuchProcess:
+        except psutil.Error:
             pass
 
 
@@ -283,7 +285,10 @@ class Supervisor:
             if m.state == "external" and not include_external:
                 continue
             if m.state not in ("stopped", "crashed"):
-                self.stop(n, force_external=include_external)
+                try:   # one failing service must not leave the rest running
+                    self.stop(n, force_external=include_external)
+                except Exception as e:
+                    self.bus.publish(n, f"[panel] stop failed: {type(e).__name__}: {e}", "error")
 
     def shutdown(self):
         self._stop.set()

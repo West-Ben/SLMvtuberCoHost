@@ -129,6 +129,8 @@ const Stream = {
     c.update(s);
   },
   onStatusLine(m) { const c = this.cards[m.source]; if (c) c.line.textContent = m.text; },
+  onLog(m) { this.cards?.[m.source]?.log(m); },
+  onBackfill() { Object.values(this.cards || {}).forEach(c => c.fillLog()); },
   card(s) {
     const dot = h("span", { class: "dot" }), badge = h("span", { class: "badge" }), meta = h("div", { class: "svc-meta" });
     const line = h("div", { class: "svc-line" }), err = h("div", { class: "small", style: { color: "var(--err)" } });
@@ -162,6 +164,14 @@ const Stream = {
       }
       await guard(() => api(`/api/services/${s.name}/flags`, { body: { flags: out } }), "flags saved — restart to apply");
     };
+    // Inline live console for this service (llama-server's opens by default).
+    const logLine = l => h("div", { class: `logline ${l.level}` }, h("span", { class: "t" }, fmtTime(l.ts)), h("span", { class: "x" }, l.text));
+    const logBox = h("div", { class: "logview svc-log" });
+    const extNote = h("div", { class: "small hidden", style: { color: "var(--warn)" } },
+      "Started outside the panel — its output isn't captured. Restart it here to see its console.");
+    const fillLog = () => { logBox.replaceChildren(S.logs.filter(l => l.source === s.name).slice(-300).map(logLine)); logBox.scrollTop = logBox.scrollHeight; };
+    const logDetails = h("details", { open: s.name === "llama", ontoggle: () => logDetails.open && fillLog() },
+      h("summary", {}, "console"), extNote, logBox);
     const el = h("div", { class: "card" },
       h("div", { class: "svc-head" }, dot, h("b", {}, s.title), badge),
       meta, rr, err, line,
@@ -175,9 +185,18 @@ const Stream = {
         } }, "Restart"),
         h("button", { class: "small ghost", onclick: () => { location.hash = "#console"; Console.select = s.name; } }, "logs ›"),
         h("label", { class: "grow", style: { textAlign: "right" } }, inStack, " in stack")),
+      logDetails,
       s.flag_schema.length ? h("details", {}, h("summary", {}, "flags"), flags,
         h("div", { class: "row", style: { marginTop: "6px" } }, h("button", { class: "small", onclick: saveFlags }, "Save flags"))) : null);
-    return { el, line, update(s) {
+    if (logDetails.open) fillLog();
+    return { el, line, fillLog, log(l) {
+      if (!logDetails.open) return;
+      const atBottom = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 30;
+      logBox.append(logLine(l));
+      if (logBox.childElementCount > 300) logBox.firstChild.remove();
+      if (atBottom) logBox.scrollTop = logBox.scrollHeight;
+    }, update(s) {
+      extNote.classList.toggle("hidden", s.state !== "external");
       dot.className = `dot ${s.state}`; badge.className = `badge ${s.state}`; badge.textContent = s.state;
       meta.replaceChildren(...[s.port && `:${s.port}`, s.pid && `pid ${s.pid}`, s.uptime_s != null && `up ${fmtDur(s.uptime_s)}`,
         s.restarts && `${s.restarts} restarts`, s.next_restart_in != null && `restart in ${s.next_restart_in}s`,
@@ -200,7 +219,7 @@ const Stream = {
       stat("Viewers", st.viewers),
       stat("Speaking", d.speaking ? "🗣 yes (mute lock)" : "no"),
       stat("Orchestrator", d.orchestrator ? (o.busy ? "⏳ reacting" : o.engine ? "idle" : "no engine") : "down",
-        o.transport && `transport=${o.transport} prompt=${o.prompt_version}`),
+        o.transport && `backend=${o.backend} transport=${o.transport} prompt=${o.prompt_version}`),
       stat("Window", d.orchestrator && o.engine ? `${o.window_age_s}s · ${o.speech_n} speech · ${o.chat_n} chat${o.vad_idle ? "" : " · VAD"}` : "—"),
       stat("Last reaction", o.last_reaction ? `${o.last_reaction.reason} · ${o.last_reaction.latency_ms} ms` : "—", o.last_reaction?.id),
       stat("Adapter", o.adapter || d.registry_current || "base_core", `registry current: ${d.registry_current || "none"}\nloaded: ${lora || "none"}`),
@@ -234,7 +253,8 @@ const Stream = {
   },
   lastFeed: null,
   async feed() {
-    const today = new Date().toISOString().slice(0, 10);
+    const now = new Date();   // local date: rows/YYYY-MM-DD.jsonl is named in local time, not UTC
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
     const d = await api(`/api/data/rows?${qs({ date: today, limit: 12 })}`).catch(() => null);
     const box = $("#feed"); if (!d || !box) return;
     const key = d.items.map(r => r.id + (r.human || "")).join(",");
@@ -717,6 +737,7 @@ const Settings = {
         h("h2", { class: "grow", style: { margin: 0 } }, "Settings"), h("span", { class: "muted small mono" }, d.env_path), save),
       h("p", { class: "muted small" }, "Values are written to .env. Blank = use the config.py default (shown as placeholder). Secrets are write-only. Services that read a changed key get a 'restart required' badge."),
       this.devicesCard(),
+      this.systemPromptCard(),
       d.groups.filter(g => groups[g]).map(g => h("div", { class: "card section" }, h("h3", {}, g), groups[g].map(s => this.row(s)))),
       this.personaCard());
   },
@@ -726,6 +747,10 @@ const Settings = {
     if (s.type === "bool") {
       inp = h("select", { onchange: mark }, h("option", { value: "" }, `default (${s.default})`), h("option", { value: "true" }, "true"), h("option", { value: "false" }, "false"));
       inp.value = (s.value || "").toLowerCase() === "true" ? "true" : (s.value || "").toLowerCase() === "false" ? "false" : "";
+    } else if (s.choices && s.choices.length) {
+      inp = h("select", { onchange: mark }, h("option", { value: "" }, s.default_label || `default (${s.default || "auto"})`),
+        s.choices.map(c => h("option", { value: c.value }, c.label)));
+      inp.value = s.choices.some(c => c.value === s.value) ? s.value : "";
     } else if (s.secret) {
       inp = h("input", { type: "password", placeholder: s.set ? "•••••• (set — type to replace)" : "unset", oninput: mark, autocomplete: "off" });
     } else {
@@ -754,6 +779,49 @@ const Settings = {
     if (r.changed.length) toast(`saved ${r.changed.join(", ")}${r.restart.length ? ` — restart: ${r.restart.join(", ")}` : ""}`, "ok", 7000);
     this.render($("#main"));
   },
+  // Write a value into a Settings dropdown/input row and mark it dirty (still needs Save .env).
+  useSetting(key, value) {
+    const inp = document.querySelector(`.setting[data-key="${key}"] select, .setting[data-key="${key}"] input`);
+    if (!inp) return;
+    if (inp.tagName === "SELECT" && value && ![...inp.options].some(o => o.value === value)) inp.append(h("option", { value }, value));
+    inp.value = value;
+    inp.dispatchEvent(new Event(inp.tagName === "SELECT" ? "change" : "input"));
+    toast(`${key} updated — Save .env to apply`);
+  },
+  audioTest(d) {
+    const opts = (c) => [h("option", { value: "" }, c.default_label), ...c.choices.map(x => h("option", { value: x.value }, x.label))];
+    const out = h("select", {}, opts(d.speaker)); out.value = d.speaker.value || "";
+    const outRes = h("span", { class: "small mono" });
+    const mic = h("select", {}, opts(d.mic)); mic.value = d.mic.value || "";
+    const micRes = h("span", { class: "small mono" });
+    const testOut = async () => {
+      outRes.textContent = "playing…";
+      const r = await guard(() => api("/api/settings/output-test", { body: { name: out.value } }));
+      outRes.textContent = !r ? "failed" : r.played ? `♪ played on ${r.device} (${r.host_api}, ${r.rate} Hz${r.how === "not_found" ? " — name not found, Windows default used" : ""})` : `nothing played (${r.how})`;
+    };
+    const testVoice = async () => {
+      outRes.textContent = "synthesizing…";
+      const r = await guard(() => api("/api/settings/voice-test", { body: {} }));
+      outRes.textContent = r ? `voice played (${r.duration_s}s) via bridge — saved setting + VB-Cable; check the bridge log for the device` : "failed";
+    };
+    const testMic = async () => {
+      micRes.textContent = "recording 3s — talk now…";
+      const body = mic.value ? { name: mic.value, seconds: 3 } : (d.ranked[0] ? { index: d.ranked[0].index, seconds: 3 } : null);
+      if (!body) { micRes.textContent = "pick a mic first"; return; }
+      const r = await guard(() => api("/api/settings/level-test", { body }));
+      micRes.textContent = r ? `${r.name}: RMS ${r.rms_dbfs.map((v, i) => `ch${i + 1} ${v}`).join(" · ")} dBFS · peak ${Math.max(...r.peak_dbfs)} · mono ${r.mono_mix_dbfs}` : "failed";
+    };
+    return h("div", { class: "col", style: { gap: "8px", marginBottom: "10px" } },
+      h("div", { class: "row" }, h("b", { style: { minWidth: "150px" } }, "Rachel's voice (output)"), out,
+        h("button", { class: "small", onclick: testOut }, "Test"),
+        h("button", { class: "small", title: "TTS → bridge /play with the SAVED setting (tts + bridge must be running)", onclick: testVoice }, "Test voice"),
+        h("button", { class: "small", onclick: () => this.useSetting("SPEAKER_DEVICE_NAME", out.value) }, "Use")),
+      outRes,
+      h("div", { class: "row" }, h("b", { style: { minWidth: "150px" } }, "Ben's mic (input)"), mic,
+        h("button", { class: "small", onclick: testMic }, "Test level (3 s)"),
+        h("button", { class: "small", onclick: () => this.useSetting("MIC_KEYWORD", mic.value) }, "Use")),
+      micRes);
+  },
   devicesCard() {
     const box = h("div", { class: "col" });
     const scan = async () => {
@@ -762,6 +830,8 @@ const Settings = {
       const rank = new Map(d.ranked.map((r, i) => [r.index, i + 1]));
       const levels = {};
       box.replaceChildren(
+        this.audioTest(d),
+        h("details", {}, h("summary", {}, `input devices (${d.inputs.length})`),
         h("div", { class: "small" }, "MIC_KEYWORD = ", h("b", {}, d.keyword || "(unset)"), " → stt-server tries: ",
           d.ranked.length ? d.ranked.map((r, i) => `${i + 1}. [${r.index}] ${r.name} @${r.rate}`).join("   ") : h("span", { style: { color: "var(--err)" } }, "no match — system default input")),
         h("table", {}, h("tr", {}, ["#", "input device", "host API", "ch", "rate", "", ""].map(t => h("th", {}, t))),
@@ -770,26 +840,60 @@ const Settings = {
             return h("tr", {}, h("td", {}, x.index), h("td", {}, x.name, rank.has(x.index) ? h("span", { class: "badge healthy", style: { marginLeft: "6px" } }, `pick #${rank.get(x.index)}`) : null),
               h("td", { class: "muted" }, x.host_api), h("td", {}, x.channels), h("td", {}, x.rate),
               h("td", { class: "row" },
-                h("button", { class: "small", title: "set MIC_KEYWORD to this device name", onclick: () => {
-                  const row = document.querySelector('.setting[data-key="MIC_KEYWORD"] input');
-                  if (row) { row.value = x.name.replace(/\s*\(.*$/, "").trim() || x.name; row.dispatchEvent(new Event("input")); toast("MIC_KEYWORD updated — Save .env to apply"); }
-                } }, "use"),
+                h("button", { class: "small", title: "set MIC_KEYWORD to this device name",
+                  onclick: () => this.useSetting("MIC_KEYWORD", x.name.replace(/\s*\(.*$/, "").trim() || x.name) }, "use"),
                 h("button", { class: "small", onclick: async () => {
                   lv.textContent = "recording 3s…";
                   const r = await guard(() => api("/api/settings/level-test", { body: { index: x.index, seconds: 3 } }));
                   lv.textContent = r ? `RMS ${r.rms_dbfs.map((v, i) => `ch${i + 1} ${v}`).join(" · ")} dBFS · mono mix ${r.mono_mix_dbfs}` : "failed";
                 } }, "test level")), lv);
-          })),
-        h("details", {}, h("summary", {}, `output devices (${d.outputs.length}) — for CABLE_DEVICE_NAME / SPEAKER_DEVICE_NAME`),
-          h("table", {}, d.outputs.map(x => h("tr", {}, h("td", {}, x.index), h("td", {}, x.name), h("td", { class: "muted" }, x.host_api), h("td", {}, x.channels), h("td", {}, x.rate))))));
+          }))),
+        h("details", {}, h("summary", {}, `output devices (${d.outputs.length}) — Windows default: ${d.default_output || "unknown"}`),
+          h("table", {}, d.outputs.map(x => h("tr", {}, h("td", {}, x.index), h("td", {}, x.name), h("td", { class: "muted" }, x.host_api), h("td", {}, x.channels), h("td", {}, x.rate),
+            h("td", {}, h("button", { class: "small", onclick: () => this.useSetting("SPEAKER_DEVICE_NAME", x.name) }, "use for Rachel")))))));
     };
-    return h("div", { class: "card section" }, h("div", { class: "row" }, h("h3", { class: "grow", style: { margin: 0 } }, "Audio devices"), h("button", { class: "small", onclick: scan }, "Scan devices")), box);
+    setTimeout(scan, 0);
+    return h("div", { class: "card section" }, h("div", { class: "row" }, h("h3", { class: "grow", style: { margin: 0 } }, "Audio devices & test"), h("button", { class: "small", onclick: scan }, "Rescan")), box);
+  },
+  systemPromptCard() {
+    const ta = h("textarea", { class: "mono", rows: 18, style: { width: "100%", resize: "vertical", fontSize: "12px" }, spellcheck: false });
+    const ver = h("span", { class: "muted small mono" });
+    const restore = h("select", { class: "small" });
+    const save = h("button", { class: "primary small", disabled: true }, "Save prompt");
+    let original = "";
+    const load = d => {
+      original = ta.value = d.text; save.disabled = true;
+      ver.textContent = `prompt_version ${d.prompt_version} · ${d.path}`;
+      restore.replaceChildren(h("option", { value: "" }, d.backups.length ? `restore a backup (${d.backups.length})…` : "no backups yet"),
+        d.backups.map(b => h("option", { value: b }, b)));
+    };
+    ta.addEventListener("input", () => save.disabled = ta.value === original);
+    save.onclick = async () => {
+      const r = await guard(() => api("/api/settings/system-prompt", { body: { text: ta.value } })); if (!r) return;
+      load(r);
+      toast(r.changed ? `saved — prompt_version ${r.prompt_version}, restart orchestrator to apply` : "no change", "ok", 7000);
+    };
+    restore.onchange = async () => {
+      if (!restore.value) return;
+      const r = await guard(() => api(`/api/settings/system-prompt/backup?${qs({ name: restore.value })}`));
+      if (r) { ta.value = r.text; save.disabled = ta.value === original; toast(`loaded ${r.name} into the editor — Save prompt to apply`); }
+      restore.value = "";
+    };
+    const preview = () => guard(() => api("/api/settings/system-prompt")).then(d => d && openDrawer("Rendered system prompt (saved version)", h("pre", {}, d.rendered)));
+    guard(() => api("/api/settings/system-prompt")).then(d => d && load(d));
+    return h("div", { class: "card section" },
+      h("div", { class: "row" }, h("h3", { class: "grow", style: { margin: 0 } }, "System prompt (persona/SYSTEM_PROMPT.md)"), restore,
+        h("button", { class: "small", onclick: preview }, "rendered"), save),
+      h("p", { class: "muted small" }, "Rachel's runtime instructions. Keep {TAG_GRAMMAR}; the tag list from tags.py is filled in there. ",
+        "Saving backs up the old file to backups/system_prompt/, changes prompt_version (rows log it; preflight warns the adapter was trained on another prompt), ",
+        "and needs an orchestrator restart. Training rebuilds prompts with whatever is saved here."),
+      ta, ver);
   },
   personaCard() {
     const box = h("div", { class: "row" });
     api("/api/settings/persona").then(d => box.replaceChildren(...d.files.map(f => h("button", { class: "small", onclick: () =>
-      openDrawer(f.name, h("div", { class: "row section" }, h("a", { href: `vscode://file/${f.path.replace(/\\/g, "/")}` }, "open in VS Code"), h("span", { class: "muted small" }, "read-only here — persona edits stay manual")), h("pre", {}, f.text)) }, f.name))));
-    return h("div", { class: "card section" }, h("h3", {}, "Persona (read-only)"), box);
+      openDrawer(f.name, h("div", { class: "row section" }, h("a", { href: `vscode://file/${f.path.replace(/\\/g, "/")}` }, "open in VS Code"), h("span", { class: "muted small" }, f.name === "SYSTEM_PROMPT.md" ? "edit it in the System prompt card" : "read-only here — persona edits stay manual")), h("pre", {}, f.text)) }, f.name))));
+    return h("div", { class: "card section" }, h("h3", {}, "Persona files"), box);
   },
 };
 

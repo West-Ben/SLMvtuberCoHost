@@ -1,21 +1,19 @@
 """
-tag_parser.py — model reply → Plan of steps (grammar in tags.py). Pure, never raises.
+tag_parser.py — model reply → Plan of steps (31 single-token slots in tags.py). Pure, never raises.
 
 Steps, in reply order:
-  Speak(text)          plain spoken text between tags — one TTS clip
-  Vocal(tag)           [sigh] [groan] [chuckle] [gasp] [laugh] [sniff] [cough] [shush] [clear throat] — one TTS clip
-  Act(expr?, anim?)    adjacent {expr:X}/{anim:X} tags (whitespace only between) — one group,
+  Speak(text)          plain spoken text between slots — one TTS clip
+  Vocal(tag)           <unused22>..<unused30> expanded to [laugh]..[shush] — one TTS clip
+  Act(expr?, anim?)    adjacent <unused0>..<unused21> slots (whitespace only between) — one group,
                        at most one expr and one anim (a duplicate overrides, flag dup_in_group:<kind>)
 
-An Act binds to the Vocal step(s) that directly follow it; together they are an
-action beat. Timing is playback.py's job — the parser only orders steps and
-never inserts expression resets.
+An Act binds to the next audio clip (Speak or Vocal run) that follows it; playback.py
+waits for that clip to finish synthesizing and fires Warudo + audio playback together.
 
-Degradation: unknown tag → TAG_ALIASES → else dropped (unknown_tag:X); bad
-braces stripped (malformed); leaked <|channel>/<|turn>/<|tool_call> markup
-stripped (leak); unknown [..] dropped (unknown_vocal:X); more than
-MAX_ACT_GROUPS groups → extras dropped (act_cap:N). A plan with no Speak and no
-Vocal is a no-op (empty steps, flag empty).
+Degradation: out-of-range <unusedN> dropped (unknown_tag:<unusedN>); stray legacy
+{...} / [...] stripped (malformed / unknown_vocal); leaked <|channel>/<|turn>/<|tool_call>
+markup stripped (leak); more than MAX_ACT_GROUPS groups → extras dropped (act_cap:N).
+A plan with no Speak and no Vocal is a no-op (empty steps, flag empty).
 """
 
 import re
@@ -95,9 +93,9 @@ _TOOLCALL_RE = re.compile(r"<\|tool_call>.*?<tool_call\|>", re.DOTALL)
 _SPECIAL_RE  = re.compile(r"<\|[^<>\s]{0,32}?>|<[^<>\s|]{1,32}\|>")
 _PARTIAL_SPECIAL_RE = re.compile(r"<\||\|>")
 
-# Full {...} span | unclosed "{expr:name" fragment | lone brace | [bracket tag]
+# Single-token <unusedN> | stray legacy {...} / lone brace | stray [bracket]
 _TOKEN_RE = re.compile(
-    r"\{[^{}]*\}|\{\s*(?:expr|anim)\s*:\s*[A-Za-z0-9_\-]*|[{}]|\[([^\[\]\n]{1,40})\]",
+    r"<unused\d+>|\{[^{}]*\}|[{}]|\[([^\[\]\n]{1,40})\]",
     re.IGNORECASE,
 )
 _WORD_RE = re.compile(r"[^\W_]", re.UNICODE)
@@ -129,29 +127,28 @@ def _clean(text: str) -> str:
 
 
 def _tokenize(text: str, flags: list[str]) -> list[tuple]:
-    """("text", s) | ("act", kind, value) | ("vocal", tag); unknown/malformed tags vanish (flagged)."""
+    """("text", s) | ("act", kind, value) | ("vocal", tag); unknown/legacy/malformed tokens vanish (flagged)."""
     events, pos = [], 0
     for m in _TOKEN_RE.finditer(text):
         events.append(("text", text[pos:m.start()]))
         pos = m.end()
         span = m.group(0)
+        if span.startswith("<unused"):
+            resolved = tags.resolve_slot(span)
+            if resolved is None:
+                flags.append(f"unknown_tag:{span[:24]}")
+                continue
+            kind, value = resolved
+            if kind == "vocal":
+                events.append(("vocal", value))
+            else:
+                events.append(("act", kind, value))
+            continue
         if span.startswith("["):
             name = tags.norm_vocal(m.group(1))
-            if name in tags.VOCAL_TAGS:
-                events.append(("vocal", name))
-            else:
-                flags.append(f"unknown_vocal:{name[:24]}")
+            flags.append(f"unknown_vocal:{name[:24]}")
             continue
-        tm = tags.BRACE_TAG_RE.fullmatch(span)
-        if tm is None:
-            flags.append("malformed")
-            continue
-        kind, name = tm.group(1).lower(), tm.group(2)
-        value = tags.resolve(kind, name)
-        if value is None:
-            flags.append(f"unknown_tag:{tags.norm_name(name)[:24]}")
-            continue
-        events.append(("act", kind, value))
+        flags.append("malformed")
     events.append(("text", text[pos:]))
     return events
 

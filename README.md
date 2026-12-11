@@ -34,7 +34,8 @@ tests/              pytest suite
 ```
 
 Runtime data is created at the project root on first use: `rows/`, `curated/`,
-`dpo/`, `datasets/`, `imagelog/`, `logs/`, `adapters/`, `rachel_memory_db/`.
+`dpo/`, `datasets/`, `imagelog/`, `logs/`, `adapters/`, `rachel_memory_db/`,
+`rachel_vmem_db/`, `models/vmem/`.
 None of it is committed.
 
 ---
@@ -75,12 +76,10 @@ Optional:
 git clone https://github.com/West-Ben/SLMvtuberCoHost.git
 cd SLMvtuberCoHost
 
-python -m venv .venv
-.venv\Scripts\activate
-
-# PyTorch first, matching your CUDA version (this is CUDA 12.1):
-pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu121
-pip install -r requirements.txt
+# Creates .venv here (packages, pip cache and temp files stay on this drive):
+# CUDA torch first, then requirements.txt with constraints.txt, then chatterbox-tts --no-deps.
+powershell -ExecutionPolicy Bypass -File setup_venv.ps1          # -Cuda cu126 etc. for other GPUs/drivers
+# start.py switches to .venv by itself; to run other scripts: .venv\Scripts\activate
 
 copy .env.example .env
 ```
@@ -160,6 +159,46 @@ python src\preflight.py --serve-cmd      # print the llama-server command line
 
 For `-m` modules, put `src` on the path first: `$env:PYTHONPATH="src"`, then
 `python -m training.training_logger stats`.
+
+---
+
+## Vision memory (image-similarity recall)
+
+Rachel can recognise visually similar past moments and named exemplars ("me in
+the beret", a specific game character). `server.py` hosts a SigLIP2 image
+embedder (`google/siglip2-base-patch16-384`, ~1.5 GB) and a Chroma store in
+`rachel_vmem_db/`. Whole frames are too coarse, so every reaction window also
+saves region crops and overlapping tiles under `imagelog/DATE/w-<id>/crops/`.
+
+- **Phase 1 (default):** `VMEM_INGEST=true` stores windows and crops in the
+  background. `VMEM_ENABLED=false`, so nothing changes in Rachel's prompt yet.
+- **Phase 2:** `VMEM_ENABLED=true` adds a text line such as
+  `[RECALL] This looks like rachel beret.` to the window when a curated exemplar
+  matches. Calibrate `VMEM_MIN_SIM` with `query` on known matches first.
+- The embedder downloads itself into `models/vmem/` on first start, in the
+  background. It falls back to `google/siglip-base-patch16-384`. If neither loads,
+  vision memory is just off and everything else keeps running.
+- It needs `transformers>=4.49` (SigLIP2). The training packages use a newer
+  version, which also works.
+- Named regions (Rachel's avatar, HUD portraits) go in `vision_regions.json`.
+  Copy `vision_regions.example.json` and fit it to your OBS layout. Without the
+  file, only tiles are saved. Set `AVATAR_OBS_SOURCE` to capture the avatar from
+  its own OBS source instead.
+
+CLI (`$env:PYTHONPATH="src"`). Commands that write refuse while `server.py` is
+running:
+
+| Command | Does |
+|---------|------|
+| `python -m vision_memory fetch-model` | download/verify the embedder, print model, dim, path, size |
+| `python -m vision_memory stats` | collection counts, queue, loaded model |
+| `python -m vision_memory query <image> [--collection vmem_exemplars]` | nearest neighbours |
+| `python -m vision_memory promote <crop_id> --label rachel_beret [--min-sim 0.85]` | approve a stored crop as a named exemplar |
+| `python -m vision_memory add-exemplar <image> --label ...` | add a hand-cropped reference image |
+| `python -m vision_memory backfill --date YYYY-MM-DD` | embed an older day's frames (no crops) |
+| `python -m vision_memory reindex` | re-embed everything after changing `VMEM_MODEL` |
+
+Exemplars are only ever added by hand. Viewer chat can't create them.
 
 ---
 

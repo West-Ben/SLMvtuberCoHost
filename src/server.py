@@ -5,8 +5,8 @@ All voice synthesis lives here so Rachel can speak both:
   • as a response to user input (called via HTTP from stt-server.py)
   • proactively during heartbeats (called as an MCP tool by the LLM)
 
-MCP endpoint : http://localhost:8050/mcp
-Speak HTTP   : POST http://localhost:8051/speak  {"text":"...", "expression":"...", "animation":"..."}
+MCP endpoint : http://127.0.0.1:8050/mcp
+Speak HTTP   : POST http://127.0.0.1:8051/speak  {"text":"...", "expression":"...", "animation":"..."}
 
 Install:
     pip install fastmcp websocket-client httpx pillow chatterbox-tts sounddevice torch numpy
@@ -50,8 +50,10 @@ from config import (
     VOICE_REF_PATH, TTS_DEVICE,
     TTS_SPEAK_PORT, OBS_BRIDGE_PORT,
     EMBED_URL, MEMORY_DB_PATH,
+    VMEM_ENABLED, VMEM_INGEST, VMEM_MODEL, VMEM_DB_PATH,
 )
 from memory import RachelMemory
+import vision_memory
 
 EXPRESSION_EXAGGERATION = {
     "neutral":    0.3,
@@ -101,23 +103,49 @@ torch.backends.cudnn.allow_tf32 = True
 
 # ─── Warudo WebSocket ──────────────────────────────────────
 
+# Last state sent to Warudo — stamped on vision-memory avatar crops (structured
+# state is more reliable than visual recall). Warudo doesn't report hat/outfit back.
+_avatar_state: dict = {"expression": None, "animation": None, "updated": None}
+
+
+# Connect → send → keep the socket open briefly → close. Tested against Warudo 2026-12-08:
+#   close right after send  → Warudo often never acts on the message (1 of 3 worked)
+#   one kept-open socket    → Warudo aborts it after a few seconds; a send into it is lost
+#   hold ~0.5 s, then close → every expression and animation acted
+# The hold runs on a background thread so callers (/avatar, the playback beat) don't wait.
+_WARUDO_HOLD_S = 0.5
+
+
+def _warudo_close_later(conn):
+    time.sleep(_WARUDO_HOLD_S)
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 def send_warudo_action(action: str, data: str = None) -> dict:
+    if action == "set_expression":
+        _avatar_state.update(expression=data, updated=time.time())
+    elif action == "play_animation":
+        _avatar_state.update(animation=data, updated=time.time())
     payload = {"action": action}
     if data is not None:
         payload["data"] = data
     try:
         conn = ws_client.create_connection(WARUDO_WS_URL, timeout=5)
         conn.send(json.dumps(payload))
-        conn.close()
+        threading.Thread(target=_warudo_close_later, args=(conn,), daemon=True).start()
         return {"status": "ok", "sent": payload}
     except Exception as e:
+        print(f"[warudo] send failed {payload}: {e}")
         return {"status": "error", "message": str(e)}
 
 
 # ─── TTS audio ship-to-bridge ─────────────────────────────
 # Playback is owned by obs_bridge; server.py synthesises PCM and POSTs it.
 
-_OBS_PLAY_URL = f"http://localhost:{OBS_BRIDGE_PORT}/play"
+_OBS_PLAY_URL = f"http://127.0.0.1:{OBS_BRIDGE_PORT}/play"
 
 
 def _post_play_to_bridge(audio_np: np.ndarray, sample_rate: int):
@@ -409,6 +437,10 @@ def start_speak_server():
     POST /memory/write           {"text", "emotion", "intensity"}
     POST /memory/dream           {}
     GET  /memory/stats
+    POST /vmem/ingest            {window_id, frame_paths, crop_paths, meta} → queued, returns at once
+    POST /vmem/query             {image_path | crop_path | image_paths, k, collection | collections,
+                                  exclude_session?, exclude_after_ts?, min_sim} → {ready, results}
+    GET  /vmem/stats
     """
     class _Handler(BaseHTTPRequestHandler):
         def _read_body(self):
@@ -427,6 +459,8 @@ def start_speak_server():
             try:
                 if self.path == "/memory/stats":
                     self._respond(_mem.stats() if _mem else {"error": "memory not ready"})
+                elif self.path == "/vmem/stats":
+                    self._respond(_vmem.stats() if _vmem else {"ready": False, "state": "disabled"})
                 else:
                     self._respond({"error": "not found"}, 404)
             except Exception as e:
@@ -528,6 +562,14 @@ def start_speak_server():
                     stats = _mem.dream(verbose=True)
                     self._respond(stats)
 
+                # Vision memory: ingest only enqueues; query embeds on the caller's
+                # thread (no GPU wait). Neither touches the TTS lock.
+                elif self.path == "/vmem/ingest":
+                    self._respond(_vmem.ingest(body) if _vmem else {"queued": False, "state": "disabled"})
+
+                elif self.path == "/vmem/query":
+                    self._respond(_vmem.query(body) if _vmem else {"ready": False, "state": "disabled", "results": []})
+
                 else:
                     self._respond({"error": "not found"}, 404)
 
@@ -539,10 +581,10 @@ def start_speak_server():
 
     # Threading server: /speak wait=true blocks for the whole utterance and must
     # not stall /avatar or the memory API meanwhile.
-    srv = ThreadingHTTPServer(("localhost", TTS_SPEAK_PORT), _Handler)
+    srv = ThreadingHTTPServer(("127.0.0.1", TTS_SPEAK_PORT), _Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    print(f"✅ Speak server: http://localhost:{TTS_SPEAK_PORT}/speak")
-    print(f"   Memory API : http://localhost:{TTS_SPEAK_PORT}/memory/{{recall,write,dream,stats}}")
+    print(f"✅ Speak server: http://127.0.0.1:{TTS_SPEAK_PORT}/speak")
+    print(f"   Memory API : http://127.0.0.1:{TTS_SPEAK_PORT}/memory/{{recall,write,dream,stats}}")
 
 
 # ─── FastMCP Server ───────────────────────────────────────
@@ -746,7 +788,36 @@ def write_memory(
 
 _tts: RachelTTS | None = None
 _mem: RachelMemory | None = None
+_vmem: "vision_memory.VisionMemoryService | None" = None
 _offload_tts_url: str | None = None
+
+
+def _gpu_idle() -> bool:
+    """Vision-memory ingest waits while Chatterbox is generating."""
+    return _tts is None or not _tts._gen_lock.locked()
+
+
+def _start_vision_memory():
+    """Model download/load runs on the service's own thread — TTS startup is not delayed. Never raises.
+    Call after RachelTTS() so the two never import transformers concurrently."""
+    global _vmem
+    if not (VMEM_INGEST or VMEM_ENABLED):
+        print("[--] Vision memory   : off (VMEM_INGEST=false, VMEM_ENABLED=false)")
+        return
+    import logging
+    vlog = logging.getLogger("vmem")     # server.py has no logging config; show download/ready lines
+    if not vlog.handlers:
+        h = logging.StreamHandler()
+        h.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        vlog.addHandler(h)
+        vlog.setLevel(logging.INFO)
+    try:
+        _vmem = vision_memory.VisionMemoryService(
+            gpu_idle=_gpu_idle, avatar_state=lambda: dict(_avatar_state)).start()
+        print(f"[..] Vision memory   : loading {VMEM_MODEL} in the background -> {VMEM_DB_PATH}")
+    except Exception as e:
+        _vmem = None
+        print(f"[!!] Vision memory unavailable: {e}")
 
 if __name__ == "__main__":
     import argparse as _ap
@@ -760,6 +831,9 @@ if __name__ == "__main__":
     _args = _parser.parse_args()
     _offload_tts_url = _args.offload_tts
     _tts = RachelTTS(device=TTS_DEVICE, voice_ref=VOICE_REF_PATH, skip_model=bool(_offload_tts_url))
+    # After Chatterbox: the vmem thread imports transformers, and a concurrent first import
+    # of transformers' lazy module from two threads fails ("cannot import name 'LlamaModel'").
+    _start_vision_memory()
     _mem = RachelMemory(persist_dir=MEMORY_DB_PATH)
     start_speak_server()
     print(f"[OK] Warudo WebSocket : {WARUDO_WS_URL}")

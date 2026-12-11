@@ -78,15 +78,27 @@ def clip_text(step) -> str:
 
 
 def build_items(steps: list) -> list[tuple]:
-    """("clip", i) for Speak / unbound Vocal; ("beat", act_i, [bound vocal indices])."""
+    """
+    Group steps into playable items:
+      ("clip", i)                unbound Speak or Vocal
+      ("beat", act_i, [clip_is]) Act bound to the immediately following Vocal run OR next Speak clip,
+                                 so Warudo fires at the exact instant the pre-synthesized audio starts.
+    """
     items, i = [], 0
     while i < len(steps):
         if isinstance(steps[i], Act):
             j = i + 1
-            while j < len(steps) and isinstance(steps[j], Vocal):
-                j += 1
-            items.append(("beat", i, list(range(i + 1, j))))
-            i = j
+            if j < len(steps) and isinstance(steps[j], Vocal):
+                while j < len(steps) and isinstance(steps[j], Vocal):
+                    j += 1
+                items.append(("beat", i, list(range(i + 1, j))))
+                i = j
+            elif j < len(steps) and isinstance(steps[j], Speak):
+                items.append(("beat", i, [j]))
+                i = j + 1
+            else:
+                items.append(("beat", i, []))
+                i += 1
         else:
             items.append(("clip", i))
             i += 1
@@ -194,20 +206,23 @@ class Sequencer:
                 if isinstance(steps[i], Speak):
                     lead_until = 0.0
                 continue
-            _, ai, vocals = item
+            _, ai, bound = item
             act = steps[ai]
             scheduled = max(free, lead_until)
             wait_until(scheduled)
-            if vocals:
-                pre.wait(clip_of[vocals[0]])     # keep face and sound simultaneous (failure returns at once)
+            if bound:
+                pre.wait(clip_of[bound[0]])      # wait until the next TTS clip is ready so Warudo + audio fire together
             T = rel()
             self.backend.act(act.expr, act.anim)
             expr_set = expr_set or act.expr is not None
             entry(ai, scheduled, T, None)
-            for n, vi in enumerate(vocals):
-                play_clip(vi, T if n == 0 else free)
+            for n, ci in enumerate(bound):
+                play_clip(ci, T if n == 0 else free)
             free = max(free, T)
-            lead_until = T + self.lead_s
+            if bound and isinstance(steps[bound[-1]], Speak):
+                lead_until = 0.0
+            else:
+                lead_until = T + self.lead_s
 
         trace.complete_t = round(free, 4)
         if expr_set:

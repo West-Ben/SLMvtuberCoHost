@@ -86,6 +86,10 @@ class ReactionRow(BaseModel):
     window_start: float
     window_end: float
     flush_reason: str = ""
+    # Vision memory recall (VMEM_ENABLED): {"labels": [...] (rendered into the
+    # prompt by prompt_format.recall_lines), "hits": [{id, collection, sim, label?}]}.
+    # Optional — rows without it (all pre-vision-memory rows) load unchanged.
+    vmem_recall: dict | None = None
 
 
 def new_row_id(ts: float) -> str:
@@ -265,6 +269,13 @@ def prune_rejected_frames(days: int, apply: bool = False, rows_dir: Path | str =
     Delete frames referenced ONLY by rejected rows older than `days`. A frame
     referenced by any row whose status != rejected is never deleted.
     Dry run unless apply=True. Returns the paths (to be) deleted.
+
+    Vision memory needs no extra protection here: a vmem_frames record points
+    at one of its window's frame_paths, so it is protected exactly when its row
+    is; crops live in w-<id>/crops/, which no row lists, so prune never deletes
+    them (and the window dir is kept while crops/ exists); exemplars are copies
+    under VMEM_DB_PATH/exemplars/. Records of pruned rejected-row frames dangle
+    harmlessly and are dropped by `python -m vision_memory reindex`.
     """
     cutoff = (now or time.time()) - days * 86400
     rows = load_effective(rows_dir)

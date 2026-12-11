@@ -10,7 +10,10 @@ preflight.py — start-of-stream checklist. Exit code 0 = PASS.
                 needs a restart — --serve-cmd prints the command)
   4. services   obs_bridge /window, TTS server (warn only); each vocal tag
                 synthesised alone must give a non-empty clip
-                (tests/test_tts_smoke.py runs the same check under pytest)
+                (tests/test_tts_smoke.py runs the same check under pytest);
+                vision memory: embedder on disk / downloadable (HEAD only),
+                loaded model id + dim, /vmem/stats, one-image embed round trip
+                (WARN unless VMEM_ENABLED)
   5. dry run    one real reaction: latest frames → model → parser; printed,
                 not spoken, not logged
 
@@ -31,6 +34,7 @@ import tags
 from config import (
     ADAPTER_REGISTRY, BASE_CORE_GGUF, BASE_CORE_MMPROJ, LLAMACPP_DIR, LLM_URL,
     LEAD_S, OBS_BRIDGE_URL, REACTION_MODE, REPO_ROOT, SPEAK_URL,
+    VMEM_ENABLED, VMEM_MODEL, VMEM_MODEL_FALLBACK, VMEM_MODEL_REVISION,
 )
 
 PARSER_TESTS = ["tests/test_tags.py", "tests/test_tag_parser.py", "tests/test_playback.py",
@@ -101,10 +105,27 @@ def check_parser_tests(r: Report):
 
 
 def check_serving(r: Report):
-    base, _ = orch._model_base_url()
+    base, token = orch._model_base_url()
     if orch._transport() != "completion":
-        r.add("WARN", "serving", f"transport={orch._transport()} direct={orch._direct_mode} — "
+        r.add("WARN", "serving", f"backend={orch._backend} transport={orch._transport()} — "
                                  "exact-prompt path not in use; adapter not checked")
+        if orch._backend != "llamacpp":
+            name = orch._backend_label()
+            url, _, model = orch._backend_endpoint()
+            if not url:
+                r.add("FAIL", name, f"no URL set ({'HF_URL' if orch._backend == 'hf' else 'LMSTUDIO_URL'})")
+                return
+            try:
+                resp = requests.get(f"{base}/v1/models", headers={"Authorization": f"Bearer {token}"}, timeout=10)
+                resp.raise_for_status()
+                ids = [m.get("id") for m in resp.json().get("data", [])]
+                if model and ids and model not in ids:
+                    r.add("WARN", name, f"{base} up, but model {model!r} not in {ids[:5]}")
+                else:
+                    r.add("PASS", name, f"{base} model={model or '(server default)'}")
+            except Exception as e:
+                r.add("FAIL", name, f"{base} unreachable ({e.__class__.__name__}) — a scaled-to-zero HF "
+                                   "endpoint can take minutes to wake")
         return
     try:
         requests.get(f"{base}/health", timeout=3).raise_for_status()
@@ -130,6 +151,52 @@ def check_services(r: Report):
             r.add("WARN", name, f"unreachable ({e.__class__.__name__})")
 
 
+def check_vision_memory(r: Report):
+    """
+    Embedder on disk or downloadable (HEAD only), what server.py actually
+    loaded, /vmem/stats, and a one-image embed round trip. FAIL only when
+    VMEM_ENABLED (retrieval in reactions); otherwise problems are WARN.
+    """
+    import vision_memory
+    bad = "FAIL" if VMEM_ENABLED else "WARN"
+    local = next((p for m in (VMEM_MODEL, VMEM_MODEL_FALLBACK)
+                  if m and (p := vision_memory.find_local(m, revision=VMEM_MODEL_REVISION if m == VMEM_MODEL else None))),
+                 None)
+    if local:
+        r.add("PASS", "vmem model on disk", str(local))
+    elif vision_memory.model_downloadable(VMEM_MODEL, VMEM_MODEL_REVISION):
+        r.add("PASS", "vmem model", f"{VMEM_MODEL} not on disk but downloadable (server.py fetches it at startup)")
+    else:
+        r.add(bad, "vmem model", f"{VMEM_MODEL} neither on disk nor reachable — `python -m vision_memory fetch-model`")
+    base = SPEAK_URL.rsplit("/", 1)[0]
+    try:
+        s = requests.get(f"{base}/vmem/stats", timeout=3).json()
+    except Exception as e:
+        r.add(bad, "vmem stats", f"server.py unreachable ({e.__class__.__name__})")
+        return
+    if not s.get("ready"):
+        r.add(bad, "vmem", f"state={s.get('state')} {s.get('error') or ''}".strip())
+        return
+    r.add("PASS", "vmem model loaded", f"{s.get('model_id')} dim={s.get('dim')}"
+                                       f"{' (fallback)' if s.get('fallback') else ''}")
+    r.add(bad if s.get("disabled") else "PASS", "vmem collections",
+          f"{s.get('counts')} disabled={s.get('disabled')} — run `python -m vision_memory reindex`"
+          if s.get("disabled") else f"{s.get('counts')} queue={s.get('queue_depth')} drops={s.get('dropped')}")
+    probe = REPO_ROOT / "imagelog" / "_preflight_vmem.jpg"
+    try:
+        from PIL import Image
+        probe.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (384, 384), (40, 90, 160)).save(probe)
+        d = requests.post(f"{base}/vmem/query", json={"image_path": str(probe), "collection": "vmem_frames", "k": 1},
+                          timeout=10).json()
+        ok = d.get("ready") and "error" not in d
+        r.add("PASS" if ok else bad, "vmem embed round-trip", "ok" if ok else str(d)[:120])
+    except Exception as e:
+        r.add(bad, "vmem embed round-trip", f"{e.__class__.__name__}: {e}")
+    finally:
+        probe.unlink(missing_ok=True)
+
+
 def check_vocal_clips(r: Report):
     """Decision D: each vocal tag synthesised alone must give a non-empty clip (Chatterbox regression guard)."""
     base = SPEAK_URL.rsplit("/", 1)[0]
@@ -146,7 +213,7 @@ def check_vocal_clips(r: Report):
 
 
 def dry_reaction(r: Report):
-    eng = orch._make_engine(row_logger=None, player=orch.PrintPlayer())
+    eng = orch._make_engine(row_logger=None, player=orch.PrintPlayer(), ingest=False)
     eng.on_speech("preflight check — say something about this game")
     rec = eng.react(eng.acc.flush("preflight"))
     if rec is None:
@@ -160,20 +227,24 @@ def dry_reaction(r: Report):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Start-of-stream preflight")
-    ap.add_argument("--direct", action="store_true", help="check the HF endpoint path instead of local llama.cpp")
+    ap.add_argument("--direct", action="store_true", help="check the HF endpoint (overrides MODEL_BACKEND)")
     ap.add_argument("--skip-dry-run", action="store_true")
     ap.add_argument("--serve-cmd", action="store_true", help="print the llama-server command and exit")
     a = ap.parse_args()
     if a.serve_cmd:
         print(serve_cmd())
         return 0
-    orch._direct_mode = a.direct
-    print(f"Rachel preflight — mode={REACTION_MODE} transport={orch._transport()} lead={LEAD_S}s\n")
+    if a.direct:
+        orch._backend = "hf"
+    orch._direct_mode = orch._backend == "hf"
+    print(f"Rachel preflight — mode={REACTION_MODE} backend={orch._backend} "
+          f"transport={orch._transport()} lead={LEAD_S}s\n")
     r = Report()
     check_versions(r)
     check_parser_tests(r)
     check_serving(r)
     check_services(r)
+    check_vision_memory(r)
     check_vocal_clips(r)
     if not a.skip_dry_run:
         dry_reaction(r)

@@ -9,11 +9,19 @@ started, watched and restarted from the panel. Code lives in src/.
 
 import os
 import runpy
+import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "src"
+VENV = ROOT / ".venv"
+
+# Run under the project venv (setup_venv.ps1) when it exists. Every service and job the
+# panel starts uses sys.executable, so they all inherit it.
+_venv_py = VENV / "Scripts" / "python.exe"
+if _venv_py.exists() and Path(sys.prefix).resolve() != VENV.resolve():
+    sys.exit(subprocess.call([str(_venv_py), str(Path(__file__).resolve()), *sys.argv[1:]]))
 
 os.chdir(ROOT)                    # runtime data (rows/, logs/, imagelog/ …) is relative to the project root
 sys.path.insert(0, str(SRC))
