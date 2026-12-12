@@ -1,5 +1,5 @@
 "use strict";
-// Rachel control panel — single page, hash-routed, no build step.
+// VTuber control panel — single page, hash-routed, no build step.
 
 // ─── helpers ─────────────────────────────────────────────
 // append/replaceChildren take the same kids as h(): nested arrays flattened, null/false skipped.
@@ -226,12 +226,12 @@ const Stream = {
       stat("VRAM", d.vram ? `${(d.vram.used_mb / 1024).toFixed(1)} / ${(d.vram.total_mb / 1024).toFixed(1)} GB · ${d.vram.util}%` : "—"));
   },
   controls() {
-    const user = h("input", { type: "text", value: "ben", style: { width: "90px" } });
-    const chat = h("input", { type: "text", class: "grow", placeholder: "say something to Rachel…" });
+    const user = h("input", { type: "text", value: "host", placeholder: "username", style: { width: "90px" } });
+    const chat = h("input", { type: "text", class: "grow", placeholder: "say something to the co-host…" });
     const speak = h("input", { type: "text", class: "grow", placeholder: "text for TTS (/speak)" });
     const expr = h("select", {}, h("option", { value: "" }, "expression…"));
     const anim = h("select", {}, h("option", { value: "" }, "animation…"));
-    const dry = h("input", { type: "text", class: "grow", placeholder: "dry reaction: Ben says…" });
+    const dry = h("input", { type: "text", class: "grow", placeholder: "dry reaction: Host says…" });
     api("/api/stream/tags").then(t => {
       expr.append(...t.expressions.map(x => h("option", { value: x }, x)));
       anim.append(...t.animations.map(x => h("option", { value: x }, x)));
@@ -283,7 +283,7 @@ function traceBar(trace) {
 function lines(speech, chat, t0) {
   const rel = t => t0 && t ? `+${(t - t0).toFixed(1)}s ` : "";
   return h("div", { class: "lines" },
-    (speech || []).map(s => h("div", {}, rel(s.t), h("b", {}, "ben: "), s.text)),
+    (speech || []).map(s => h("div", {}, rel(s.t), h("b", {}, "host: "), s.text)),
     (chat || []).map(c => h("div", {}, rel(c.t), h("b", {}, `${c.user}: `), c.text)));
 }
 function markButtons(r, after) {
@@ -812,12 +812,12 @@ const Settings = {
       micRes.textContent = r ? `${r.name}: RMS ${r.rms_dbfs.map((v, i) => `ch${i + 1} ${v}`).join(" · ")} dBFS · peak ${Math.max(...r.peak_dbfs)} · mono ${r.mono_mix_dbfs}` : "failed";
     };
     return h("div", { class: "col", style: { gap: "8px", marginBottom: "10px" } },
-      h("div", { class: "row" }, h("b", { style: { minWidth: "150px" } }, "Rachel's voice (output)"), out,
+      h("div", { class: "row" }, h("b", { style: { minWidth: "150px" } }, "Co-host voice (output)"), out,
         h("button", { class: "small", onclick: testOut }, "Test"),
         h("button", { class: "small", title: "TTS → bridge /play with the SAVED setting (tts + bridge must be running)", onclick: testVoice }, "Test voice"),
         h("button", { class: "small", onclick: () => this.useSetting("SPEAKER_DEVICE_NAME", out.value) }, "Use")),
       outRes,
-      h("div", { class: "row" }, h("b", { style: { minWidth: "150px" } }, "Ben's mic (input)"), mic,
+      h("div", { class: "row" }, h("b", { style: { minWidth: "150px" } }, "Host mic (input)"), mic,
         h("button", { class: "small", onclick: testMic }, "Test level (3 s)"),
         h("button", { class: "small", onclick: () => this.useSetting("MIC_KEYWORD", mic.value) }, "Use")),
       micRes);
@@ -850,7 +850,7 @@ const Settings = {
           }))),
         h("details", {}, h("summary", {}, `output devices (${d.outputs.length}) — Windows default: ${d.default_output || "unknown"}`),
           h("table", {}, d.outputs.map(x => h("tr", {}, h("td", {}, x.index), h("td", {}, x.name), h("td", { class: "muted" }, x.host_api), h("td", {}, x.channels), h("td", {}, x.rate),
-            h("td", {}, h("button", { class: "small", onclick: () => this.useSetting("SPEAKER_DEVICE_NAME", x.name) }, "use for Rachel")))))));
+            h("td", {}, h("button", { class: "small", onclick: () => this.useSetting("SPEAKER_DEVICE_NAME", x.name) }, "use for voice")))))));
     };
     setTimeout(scan, 0);
     return h("div", { class: "card section" }, h("div", { class: "row" }, h("h3", { class: "grow", style: { margin: 0 } }, "Audio devices & test"), h("button", { class: "small", onclick: scan }, "Rescan")), box);
@@ -884,7 +884,7 @@ const Settings = {
     return h("div", { class: "card section" },
       h("div", { class: "row" }, h("h3", { class: "grow", style: { margin: 0 } }, "System prompt (persona/SYSTEM_PROMPT.md)"), restore,
         h("button", { class: "small", onclick: preview }, "rendered"), save),
-      h("p", { class: "muted small" }, "Rachel's runtime instructions. Keep {TAG_GRAMMAR}; the tag list from tags.py is filled in there. ",
+      h("p", { class: "muted small" }, "Co-host runtime instructions. Keep {TAG_GRAMMAR} if used; the tag list from tags.py is filled in there. ",
         "Saving backs up the old file to backups/system_prompt/, changes prompt_version (rows log it; preflight warns the adapter was trained on another prompt), ",
         "and needs an orchestrator restart. Training rebuilds prompts with whatever is saved here."),
       ta, ver);

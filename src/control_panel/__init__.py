@@ -1,4 +1,4 @@
-"""Rachel control panel — one local web app to launch, watch, configure and train the pipeline."""
+"""VTuber control panel — one local web app to launch, watch, configure and train the pipeline."""
 
 import os
 import sys

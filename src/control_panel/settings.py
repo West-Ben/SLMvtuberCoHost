@@ -266,7 +266,7 @@ def audio_devices(keyword: str | None = None) -> dict:
 
 
 def output_test(name: str, seconds: float = 1.5) -> dict:
-    """Play a two-tone chime on the device Rachel would use for SPEAKER_DEVICE_NAME=name,
+    """Play a two-tone chime on the device the co-host would use for SPEAKER_DEVICE_NAME=name,
     resolved exactly as obs_bridge resolves it ("" = current Windows default output)."""
     import numpy as np
     import sounddevice as sd

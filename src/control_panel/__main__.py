@@ -13,14 +13,14 @@ import uvicorn
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Rachel control panel")
+    ap = argparse.ArgumentParser(description="VTuber control panel")
     ap.add_argument("--port", type=int, default=8060)
     ap.add_argument("--no-browser", action="store_true")
     a = ap.parse_args()
     url = f"http://127.0.0.1:{a.port}/"
     if not a.no_browser:
         threading.Timer(1.5, webbrowser.open, args=(url,)).start()
-    print(f"Rachel control panel → {url}")
+    print(f"VTuber control panel → {url}")
     uvicorn.run("control_panel.app:app", host="127.0.0.1", port=a.port, log_level="warning")
 
 

@@ -45,7 +45,7 @@ async def lifespan(app: FastAPI):
     await run_in_threadpool(sup.shutdown)
 
 
-app = FastAPI(title="Rachel Control Panel", lifespan=lifespan)
+app = FastAPI(title="VTuber Control Panel", lifespan=lifespan)
 app.include_router(data_api.router)
 
 
@@ -212,7 +212,7 @@ async def level_test(body: dict):
 @app.post("/api/settings/voice-test")
 async def voice_test(body: dict):
     """Synthesize one line with server.py and play it through obs_bridge's real playback path
-    (the saved SPEAKER_DEVICE_NAME + VB-Cable) — the end-to-end check for Rachel's audio."""
+    (the saved SPEAKER_DEVICE_NAME + VB-Cable) — the end-to-end check for the co-host's audio."""
     from config import TTS_SPEAK_PORT
     base = f"http://127.0.0.1:{TTS_SPEAK_PORT}"
     text = str(body.get("text") or "testing, can you hear me?")[:200]
@@ -321,7 +321,7 @@ def _post(url: str, payload: dict, timeout: float = 30):
 @app.post("/api/stream/chat")
 async def stream_chat(body: dict):
     return await run_in_threadpool(_post, "http://127.0.0.1:8052/chat-input",
-                                   {"user": body.get("user") or "ben", "text": body.get("text", "")})
+                                   {"user": body.get("user") or "host", "text": body.get("text", "")})
 
 
 @app.post("/api/stream/speak")

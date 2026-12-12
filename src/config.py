@@ -53,7 +53,7 @@ STT_WHISPER_MODEL  = (os.getenv("STT_WHISPER_MODEL", "small.en") or "small.en").
 STT_WHISPER_DEVICE = (os.getenv("STT_WHISPER_DEVICE", "cpu") or "cpu").strip().lower()    # cpu | cuda | auto
 
 CABLE_DEVICE_NAME   = os.getenv("CABLE_DEVICE_NAME",   "CABLE Input")   # VB-Audio → Warudo lip sync
-SPEAKER_DEVICE_NAME = os.getenv("SPEAKER_DEVICE_NAME", "")              # Rachel's speaker: "" = current Windows output · none = VB-Cable only · else name (missing → Windows output)
+SPEAKER_DEVICE_NAME = os.getenv("SPEAKER_DEVICE_NAME", "")              # Co-host speaker: "" = current Windows output · none = VB-Cable only · else name (missing → Windows output)
 TTS_DEVICE          = os.getenv("TTS_DEVICE",          "cuda")
 TTS_VOLUME          = float(os.getenv("TTS_VOLUME",    "2.0"))           # linear gain applied to TTS output (1.0 = unity)
 

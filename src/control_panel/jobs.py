@@ -156,7 +156,7 @@ def palette() -> dict[str, dict]:
         "serve-cmd":            {"argv": s("preflight.py", "--serve-cmd"), "help": "print the llama-server command"},
         "pytest":               {"argv": m("pytest", "tests/", "-q", "-p", "no:cacheprovider"), "help": "full test suite"},
         "rows-stats":           {"argv": m("training.training_logger", "stats"), "help": "row counts by status / input_kind"},
-        "review-queue":         {"argv": m("training.training_logger", "review-queue", "--n", "20"), "help": "rows Ben should look at first"},
+        "review-queue":         {"argv": m("training.training_logger", "review-queue", "--n", "20"), "help": "rows to review first"},
         "prune-dry-run":        {"argv": m("training.training_logger", "prune", "--days", "14"), "help": "frames only rejected rows use (dry run)"},
         "registry-show":        {"argv": m("training.registry", "show"), "help": "adapters/registry.json"},
         "eval-build-set":       {"argv": m("training.eval_gate", "build-set"), "help": "fixed eval set (once)"},
